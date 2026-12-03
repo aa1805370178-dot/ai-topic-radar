@@ -1,0 +1,452 @@
+"""Long-term storage. Legacy tables are only read by this module."""
+import json
+import math
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+from . import DATA_DIR, METRICS, PLATFORMS, ROOT, engagement
+
+DEFAULT_DB = DATA_DIR / "radar.sqlite"
+HOUR = 3600
+DAY = 24 * HOUR
+TIER_INTERVALS = {"warm": 5 * HOUR, "cold": DAY}
+TIER_BUDGETS = {"warm": 24, "cold": 12}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS topics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    keywords_json TEXT NOT NULL,          -- JSON 数组：搜索与匹配关键词
+    exclude_json TEXT NOT NULL DEFAULT '[]',
+    platforms_json TEXT NOT NULL,         -- JSON 数组：["B站","微博","抖音","小红书"]
+    status TEXT NOT NULL DEFAULT 'active',-- active | paused | archived
+    interval_minutes INTEGER NOT NULL DEFAULT 60,
+    discover_every_n INTEGER NOT NULL DEFAULT 2, -- 每 N 轮执行一次发现，其余轮次专注回访
+    notes TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_discovered_at INTEGER NOT NULL DEFAULT 0,
+    last_sampled_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS topic_works (
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'discovery', -- discovery | manual_pin | legacy_import
+    pinned INTEGER NOT NULL DEFAULT 0,
+    tracking_tier TEXT NOT NULL DEFAULT 'hot', -- hot | warm | cold | stopped
+    added_at INTEGER NOT NULL,
+    last_tracked_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (topic_id, platform, work_id)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_works_tier ON topic_works(topic_id, tracking_tier, last_tracked_at);
+
+CREATE TABLE IF NOT EXISTS work_metrics (
+    platform TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    views INTEGER,
+    likes INTEGER,
+    comments INTEGER,
+    shares INTEGER,
+    collects INTEGER,
+    danmaku INTEGER,
+    engagement REAL,
+    raw_source TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, work_id, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_work_metrics_ts ON work_metrics(ts);
+CREATE INDEX IF NOT EXISTS idx_work_metrics_work ON work_metrics(platform, work_id, ts);
+"""
+
+TIMESERIES_TABLE = """
+CREATE TABLE IF NOT EXISTS topic_timeseries (
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    bucket_ts INTEGER NOT NULL,
+    granularity TEXT NOT NULL DEFAULT 'hour' CHECK (granularity IN ('hour','day')),
+    tracked_works INTEGER NOT NULL DEFAULT 0,
+    new_works INTEGER NOT NULL DEFAULT 0,
+    active_authors INTEGER NOT NULL DEFAULT 0,
+    top_author_share REAL NOT NULL DEFAULT 0,
+    total_views INTEGER NOT NULL DEFAULT 0,
+    total_likes INTEGER NOT NULL DEFAULT 0,
+    total_comments INTEGER NOT NULL DEFAULT 0,
+    total_shares INTEGER NOT NULL DEFAULT 0,
+    total_collects INTEGER NOT NULL DEFAULT 0,
+    total_engagement REAL NOT NULL DEFAULT 0,
+    delta_views REAL NOT NULL DEFAULT 0,
+    delta_likes REAL NOT NULL DEFAULT 0,
+    delta_comments REAL NOT NULL DEFAULT 0,
+    delta_shares REAL NOT NULL DEFAULT 0,
+    delta_collects REAL NOT NULL DEFAULT 0,
+    delta_engagement REAL NOT NULL DEFAULT 0,
+    board_best_rank INTEGER,
+    board_max_heat INTEGER,
+    normalized_index REAL NOT NULL DEFAULT 0,
+    coverage INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (topic_id, granularity, platform, bucket_ts)
+)
+"""
+
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS board_snapshots (
+    platform TEXT NOT NULL,
+    board TEXT NOT NULL DEFAULT '主榜',
+    ts INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    rank INTEGER NOT NULL,
+    heat INTEGER,
+    url TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, board, ts, title)
+);
+CREATE INDEX IF NOT EXISTS idx_board_snapshots_ts ON board_snapshots(platform, ts);
+
+CREATE TABLE IF NOT EXISTS collector_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER,
+    platform TEXT NOT NULL,
+    stage TEXT NOT NULL,                  -- discover | resample | board | aggregate
+    adapter TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    items_found INTEGER NOT NULL DEFAULT 0,
+    items_sampled INTEGER NOT NULL DEFAULT 0,
+    auth_status TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_collector_runs_time ON collector_runs(started_at DESC);
+CREATE TABLE IF NOT EXISTS tracked_works (
+    platform TEXT NOT NULL, work_id TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL, url TEXT NOT NULL, published INTEGER NOT NULL DEFAULT 0,
+    first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, locator TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (platform, work_id)
+);
+CREATE TABLE IF NOT EXISTS tracker_attempts (
+    topic_id INTEGER NOT NULL, platform TEXT NOT NULL, work_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    PRIMARY KEY (topic_id, platform, work_id),
+    FOREIGN KEY (topic_id, platform, work_id) REFERENCES topic_works ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS tracker_schedule (
+    topic_id INTEGER PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
+    rounds INTEGER NOT NULL DEFAULT 0, last_discovery_round INTEGER NOT NULL DEFAULT 0,
+    token TEXT, expires_at INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def now_ts():
+    return int(time.time())
+
+
+def safe_url(value):
+    """Store a display URL without query credentials, fragments or user information."""
+    try:
+        uri = urlsplit(value or "")
+        if uri.scheme in ("http", "https") and uri.hostname and not uri.username and not uri.password:
+            return urlunsplit((uri.scheme, uri.hostname, uri.path, "", ""))
+    except ValueError:
+        pass
+    return ""
+
+
+def topic_row(row):
+    if row is None:
+        return None
+    result = dict(row)
+    for key in ("keywords", "exclude", "platforms"):
+        result[key] = json.loads(result.pop(key + "_json"))
+    return result
+
+
+class Database:
+    def __init__(self, path=DEFAULT_DB):
+        self.path = Path(path)
+
+    @contextmanager
+    def connect(self, *, write=False):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.create_function("safe_url", 1, safe_url, deterministic=True)
+        try:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def initialize(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=15)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+        finally:
+            conn.close()
+        return migrate_legacy_data(self)
+
+    def topics(self):
+        with self.connect() as conn:
+            return [topic_row(row) for row in conn.execute("SELECT * FROM topics ORDER BY id")]
+
+    def topic(self, topic_id):
+        with self.connect() as conn:
+            return topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+
+    def create_topic(self, **values):
+        from .analytics import aggregate_topic
+
+        with self.connect(write=True) as conn:
+            topic = insert_topic(conn, **values)
+            aggregate_topic(conn, topic)
+            return topic
+
+    def update_topic(self, topic_id, values):
+        from .analytics import aggregate_topic
+
+        fields = {}
+        for key, value in values.items():
+            if key in ("keywords", "exclude", "platforms"):
+                fields[f"{key}_json"] = json.dumps(value, ensure_ascii=False)
+            elif key in ("name", "notes", "status", "interval_minutes", "discover_every_n"):
+                fields[key] = value
+        with self.connect(write=True) as conn:
+            if fields:
+                fields["updated_at"] = now_ts()
+                assignments = ",".join(f"{field}=?" for field in fields)
+                conn.execute(f"UPDATE topics SET {assignments} WHERE id=?", (*fields.values(), topic_id))
+                if values.keys() & {"keywords", "exclude", "platforms"}:
+                    conn.execute("UPDATE topics SET last_discovered_at=0 WHERE id=?", (topic_id,))
+            topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+            if topic and values.keys() & {"keywords", "exclude", "platforms", "interval_minutes"}:
+                aggregate_topic(conn, topic)
+            return topic
+
+    def delete_topic(self, topic_id):
+        with self.connect(write=True) as conn:
+            return bool(conn.execute("DELETE FROM topics WHERE id=?", (topic_id,)).rowcount)
+
+    def attach(self, conn, topic_id, work, ts, *, pinned=False):
+        conn.execute("""INSERT INTO tracked_works
+            (platform,work_id,author,title,url,published,first_seen,last_seen,locator) VALUES (?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(platform,work_id) DO UPDATE SET
+            author=COALESCE(NULLIF(excluded.author,''),tracked_works.author),
+            title=CASE WHEN excluded.title IN ('',excluded.work_id) AND tracked_works.title<>''
+                       THEN tracked_works.title ELSE excluded.title END,
+            url=COALESCE(NULLIF(excluded.url,''),tracked_works.url),
+            published=COALESCE(NULLIF(excluded.published,0),tracked_works.published),
+            last_seen=MAX(tracked_works.last_seen,excluded.last_seen),
+            locator=COALESCE(NULLIF(excluded.locator,''),tracked_works.locator)""",
+            (work.platform, work.work_id, work.author, work.title, safe_url(work.url),
+             work.published, ts, ts, work.locator))
+        conn.execute("""INSERT INTO topic_works(topic_id,platform,work_id,source,pinned,added_at) VALUES (?,?,?,?,?,?)
+            ON CONFLICT(topic_id,platform,work_id) DO UPDATE SET pinned=MAX(topic_works.pinned,excluded.pinned),
+            source=CASE WHEN excluded.pinned THEN 'manual_pin' ELSE topic_works.source END""",
+            (topic_id, work.platform, work.work_id, "manual_pin" if pinned else "discovery", int(pinned), ts))
+
+    def store_metric(self, conn, platform, work_id, ts, point, source):
+        values = {key: getattr(point, key) for key in METRICS}
+        if all(value is None for value in values.values()):
+            return False
+        # Two topics can observe the same work in the same second. Keep complementary counters.
+        previous = conn.execute("SELECT * FROM work_metrics WHERE platform=? AND work_id=? AND ts=?",
+                                (platform, work_id, ts)).fetchone()
+        if previous:
+            values = {key: previous[key] if value is None else value for key, value in values.items()}
+        conn.execute("""INSERT OR REPLACE INTO work_metrics
+            (platform,work_id,ts,views,likes,comments,shares,collects,danmaku,engagement,raw_source)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (platform, work_id, ts, *values.values(), engagement(values), source))
+        return True
+
+    def resampling_queue(self, topic_id, platform, now=None):
+        from .analytics import bucket_deltas, bucket_at
+
+        now = now_ts() if now is None else now
+        with self.connect(write=True) as conn:
+            topic = conn.execute("SELECT interval_minutes FROM topics WHERE id=?", (topic_id,)).fetchone()
+            queues = {name: [] for name in ("pinned", "hot", "warm", "cold")}
+            if topic is None:
+                return queues
+            history = {}
+            for point in conn.execute("""SELECT m.* FROM topic_works tw JOIN work_metrics m USING(platform,work_id)
+                    WHERE tw.topic_id=? AND tw.platform=? AND tw.pinned=0 AND m.ts>=? AND m.ts<=?
+                    ORDER BY m.work_id,m.ts""", (topic_id, platform, now-3*DAY, now)):
+                history.setdefault(point["work_id"], []).append(point)
+            rows = conn.execute("""SELECT w.*,tw.pinned,tw.tracking_tier,tw.last_tracked_at,tw.added_at,
+                MAX(tw.last_tracked_at, COALESCE(a.ts,0)) AS last_attempt
+                FROM topic_works tw JOIN tracked_works w USING(platform,work_id)
+                LEFT JOIN tracker_attempts a USING(topic_id,platform,work_id)
+                WHERE tw.topic_id=? AND tw.platform=? ORDER BY last_attempt,tw.added_at,tw.work_id""",
+                (topic_id, platform)).fetchall()
+            population = dict.fromkeys(TIER_BUDGETS, 0)
+            changed = []
+            lower = bucket_at(now-DAY, HOUR)
+            for record in rows:
+                row = dict(record)
+                tier = row["tracking_tier"]
+                if row["pinned"]:
+                    queues["pinned"].append(row)
+                    continue
+                age = now - (row["published"] or row["first_seen"])
+                recent = bucket_deltas(history.get(row["work_id"], []), HOUR, lower)
+                fast = sum(point["engagement"] for ts, point in recent.items() if ts >= bucket_at(now-6*HOUR, HOUR))
+                residual = sum(point["engagement"] for point in recent.values())
+                if age <= 3*DAY or fast >= 10:
+                    current = "hot"
+                elif age <= 14*DAY or residual > 0:
+                    current = "warm"
+                elif age <= 30*DAY or now-row["added_at"] <= 30*DAY:
+                    current = "cold"
+                else:
+                    current = "stopped"
+                if current != tier:
+                    changed.append((current, topic_id, platform, row["work_id"]))
+                row["tracking_tier"] = current
+                if current in population:
+                    population[current] += 1
+                if current in queues and (not row["last_attempt"] or
+                                         now-row["last_attempt"] >= TIER_INTERVALS.get(current, 0)):
+                    queues[current].append(row)
+            conn.executemany("UPDATE topic_works SET tracking_tier=? WHERE topic_id=? AND platform=? AND work_id=?",
+                             changed)
+            for tier, base in TIER_BUDGETS.items():
+                windows = max(1, TIER_INTERVALS[tier] // (topic["interval_minutes"]*60))
+                budget = max(base, math.ceil(population[tier] / windows))
+                queues[tier] = queues[tier][:budget]
+            return queues
+
+    def record_attempt(self, conn, topic_id, platform, work_id, ts, sampled):
+        conn.execute("""INSERT INTO tracker_attempts VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET ts=excluded.ts""",
+                     (topic_id, platform, work_id, ts))
+        if sampled:
+            conn.execute("""UPDATE topic_works SET last_tracked_at=? WHERE topic_id=? AND platform=? AND work_id=?""",
+                         (ts, topic_id, platform, work_id))
+
+    def save_boards(self, entries):
+        with self.connect(write=True) as conn:
+            conn.executemany("""INSERT INTO board_snapshots VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT DO UPDATE SET rank=excluded.rank,heat=COALESCE(excluded.heat,board_snapshots.heat),
+                url=excluded.url""",
+                [(r.platform, r.board, r.ts, r.title, r.rank, r.heat, safe_url(r.url)) for r in entries])
+
+    def log_run(self, topic_id, platform, stage, adapter, started_at, ok, found, sampled, auth_status, message):
+        with self.connect(write=True) as conn:
+            conn.execute("""INSERT INTO collector_runs(topic_id,platform,stage,adapter,started_at,finished_at,
+                ok,items_found,items_sampled,auth_status,message) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (topic_id, platform, stage, adapter, started_at, now_ts(), int(ok), found, sampled,
+                 auth_status, message))
+
+    def runs(self, limit=50):
+        with self.connect() as conn:
+            return [dict(row) for row in conn.execute("""SELECT r.*,t.name topic_name FROM collector_runs r
+                LEFT JOIN topics t ON t.id=r.topic_id ORDER BY r.id DESC LIMIT ?""", (limit,))]
+
+    def claim(self, topic_id, token, now, *, force=False):
+        with self.connect(write=True) as conn:
+            topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+            if not topic or (not force and (topic["status"] != "active" or
+                    now < topic["last_sampled_at"] + topic["interval_minutes"] * 60)):
+                return None
+            conn.execute("INSERT OR IGNORE INTO tracker_schedule(topic_id) VALUES (?)", (topic_id,))
+            state = conn.execute("SELECT * FROM tracker_schedule WHERE topic_id=?", (topic_id,)).fetchone()
+            if state["expires_at"] > now:
+                return None
+            conn.execute("UPDATE tracker_schedule SET token=?,expires_at=? WHERE topic_id=?", (token, now+180, topic_id))
+            topic["discover"] = (force or not topic["last_discovered_at"] or
+                state["rounds"] + 1 - state["last_discovery_round"] >= topic["discover_every_n"])
+            topic["schedule_round"] = state["rounds"]
+            return topic
+
+    def renew(self, topic_id, token):
+        with self.connect(write=True) as conn:
+            return bool(conn.execute("UPDATE tracker_schedule SET expires_at=? WHERE topic_id=? AND token=?",
+                                     (now_ts()+180, topic_id, token)).rowcount)
+
+    def finish(self, topic_id, token, now, *, completed, discovered):
+        with self.connect(write=True) as conn:
+            row = conn.execute("SELECT rounds FROM tracker_schedule WHERE topic_id=? AND token=?",
+                               (topic_id, token)).fetchone()
+            if row is None:
+                return
+            conn.execute("UPDATE tracker_schedule SET token=NULL,expires_at=0,rounds=rounds+? WHERE topic_id=?",
+                         (int(completed), topic_id))
+            if completed:
+                conn.execute("UPDATE topics SET last_sampled_at=? WHERE id=?", (now, topic_id))
+            if discovered:
+                conn.execute("UPDATE tracker_schedule SET last_discovery_round=? WHERE topic_id=?",
+                             (row["rounds"]+int(completed), topic_id))
+                conn.execute("UPDATE topics SET last_discovered_at=? WHERE id=?", (now, topic_id))
+
+
+def insert_topic(conn, name, keywords, exclude=(), platforms=tuple(PLATFORMS), status="active",
+                 interval_minutes=60, discover_every_n=2, notes="", now=None):
+    now = now_ts() if now is None else now
+    lists = [json.dumps(value, ensure_ascii=False) for value in (keywords, exclude, platforms)]
+    cursor = conn.execute("""INSERT INTO topics(name,keywords_json,exclude_json,platforms_json,status,
+        interval_minutes,discover_every_n,notes,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (name, *lists, status, interval_minutes, discover_every_n, notes, now, now))
+    return topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (cursor.lastrowid,)).fetchone())
+
+
+def migrate_legacy_data(db, now=None):
+    from .analytics import aggregate_topic
+
+    now = now_ts() if now is None else now
+    with db.connect(write=True) as conn:
+        previous = {row["name"] for row in conn.execute("PRAGMA table_info(topic_timeseries)")}
+        upgrade = bool(previous and "granularity" not in previous)
+        if upgrade:
+            conn.execute("ALTER TABLE topic_timeseries RENAME TO tracker_hourly_upgrade")
+        conn.execute(TIMESERIES_TABLE)
+        if upgrade:
+            columns = [row["name"] for row in conn.execute("PRAGMA table_info(topic_timeseries)")
+                       if row["name"] in previous]
+            fields = ",".join(columns)
+            conn.execute(f"INSERT INTO topic_timeseries({fields}) SELECT {fields} FROM tracker_hourly_upgrade")
+            conn.execute("DROP TABLE tracker_hourly_upgrade")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_topic_ts_query
+                      ON topic_timeseries(topic_id,granularity,bucket_ts)""")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        imported = {"samples": 0, "board_items": 0, "works": 0}
+        if "samples" in tables:
+            imported["samples"] = conn.execute("""INSERT OR IGNORE INTO work_metrics
+                (platform,work_id,ts,comments,engagement,raw_source)
+                SELECT platform,id,t,n,n*3.0,'legacy_samples' FROM samples""").rowcount
+        if "board_items" in tables:
+            imported["board_items"] = conn.execute("""INSERT OR IGNORE INTO board_snapshots
+                (platform,board,ts,title,rank,url)
+                SELECT platform,'公开热榜',t,title,rank,safe_url(url) FROM board_items""").rowcount
+        if "works" in tables:
+            imported["works"] = conn.execute("""INSERT OR IGNORE INTO tracked_works
+                (platform,work_id,author,title,url,published,first_seen,last_seen)
+                SELECT platform,id,COALESCE(author,''),COALESCE(title,''),safe_url(url),
+                    COALESCE(published,0),COALESCE(first,last,0),COALESCE(last,first,0) FROM works""").rowcount
+        bootstrap = not conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone()
+        if bootstrap:
+            try:
+                config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                # Wheel installations do not carry the legacy application's local configuration.
+                config = {"board_keywords": ["AI", "人工智能", "大模型", "智能体"], "interval_minutes": 60}
+            topic = insert_topic(conn, "AI 综合热点", config["board_keywords"],
+                                 interval_minutes=config["interval_minutes"], now=now)
+            if "works" in tables:
+                conn.execute("""INSERT OR IGNORE INTO topic_works
+                    (topic_id,platform,work_id,source,added_at,last_tracked_at)
+                    SELECT ?,w.platform,w.work_id,'legacy_import',w.first_seen,
+                        COALESCE((SELECT MAX(ts) FROM work_metrics m WHERE
+                            (m.platform,m.work_id)=(w.platform,w.work_id)),0)
+                    FROM tracked_works w JOIN works l ON (l.platform,l.id)=(w.platform,w.work_id)
+                    WHERE w.platform='B站' AND l.last>=?""", (topic["id"], now-7*DAY))
+        if upgrade or bootstrap or imported["samples"] or imported["board_items"]:
+            for row in conn.execute("SELECT * FROM topics").fetchall():
+                aggregate_topic(conn, topic_row(row))
+        return {**imported, "bootstrapped": bootstrap}

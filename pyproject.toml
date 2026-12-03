@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-topic-radar"
+version = "2.0.0"
+description = "Local, agent-first multi-platform traffic analytics and scheduled sampling"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dynamic = ["dependencies"]
+
+[project.scripts]
+radar-cli = "radar_cli:main"
+radar-mcp = "tracker.mcp_server:main"
+
+[tool.setuptools]
+packages = ["tracker", "tracker.adapters", "web"]
+py-modules = ["radar_cli", "radar", "boards", "ranking", "sources", "daily", "daily_sources"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.package-data]
+web = ["*.html", "*.js", "*.css"]

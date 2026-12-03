@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ai-topic-radar": {
+      "command": "python",
+      "args": ["-m", "tracker.mcp_server"]
+    }
+  }
+}

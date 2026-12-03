@@ -1,0 +1,39 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+    id 'com.chaquo.python' version '17.2.0'
+}
+
+android {
+    namespace 'app.airadar.mobile'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        applicationId 'app.airadar.mobile'
+        minSdk 26
+        targetSdk 35
+        versionCode 5
+        versionName '0.5.0'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.11'
+        if (System.getenv('RADAR_BUILD_PYTHON')) {
+            buildPython(System.getenv('RADAR_BUILD_PYTHON'))
+        }
+        pip { install(file('wheels/tzdata-2026.6-py2.py3-none-any.whl').absolutePath) }
+        extractPackages('tzdata')
+    }
+    sourceSets {
+        main {
+            srcDir('..')
+            include('radar.py', 'boards.py', 'ranking.py', 'sources.py', 'config.json', 'daily.py', 'daily_sources.py')
+        }
+    }
+}

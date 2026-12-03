@@ -1,0 +1,7 @@
+{
+  "name": "ai-topic-radar",
+  "version": "2.0.0",
+  "description": "Inspect cross-platform traffic curves, briefings, and local sampling from Claude Code.",
+  "author": {"name": "AI Topic Radar contributors"},
+  "license": "MIT"
+}

@@ -1,0 +1,423 @@
+"""Loopback REST API and static dashboard."""
+import hashlib
+import os
+import sqlite3
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import PLATFORMS, ROOT, VERSION
+from .adapters import verify_credentials
+from .adapters.base import parse_work_url
+from .analytics import agent_digest, agent_topic_summary, aggregate_topic, curves, list_works, topic_summary
+from .db import DEFAULT_DB, Database, now_ts, topic_row
+from .scheduler import Scheduler
+from .vault import FIELDS, BrowserLogin, Vault, VaultError
+
+Platform = Literal["B站", "微博", "抖音", "小红书"]
+AuthPlatform = Literal["B站", "微博", "抖音", "小红书", "tikhub"]
+Status = Literal["active", "paused", "archived"]
+Period = Literal["24h", "7d", "30d", "all"]
+Granularity = Literal["raw", "hour", "day"]
+Metric = Literal["normalized_index", "delta_engagement", "total_engagement", "delta_comments",
+                 "delta_views", "delta_likes", "board_rank"]
+TopicName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+Keyword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TopicInput(StrictModel):
+    name: TopicName
+    keywords: list[Keyword] = Field(min_length=1, max_length=60)
+    exclude: list[Keyword] = Field(default_factory=list, max_length=60)
+    platforms: list[Platform] = Field(default_factory=lambda: list(PLATFORMS), min_length=1, max_length=4)
+    status: Status = "active"
+    interval_minutes: int = Field(default=60, ge=1, le=10080)
+    discover_every_n: int = Field(default=2, ge=1, le=48)
+    notes: str = Field(default="", max_length=4000)
+
+    @field_validator("keywords", "exclude", "platforms", check_fields=False)
+    @classmethod
+    def deduplicate(cls, value):
+        return list(dict.fromkeys(value))
+
+
+class TopicPatch(TopicInput):
+    name: TopicName | None = None
+    keywords: list[Keyword] | None = Field(default=None, min_length=1, max_length=60)
+    exclude: list[Keyword] | None = Field(default=None, max_length=60)
+    platforms: list[Platform] | None = Field(default=None, min_length=1, max_length=4)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null(cls, data):
+        if isinstance(data, dict) and any(value is None for value in data.values()):
+            raise ValueError("字段不能为空")
+        return data
+
+
+class PinInput(StrictModel):
+    url: str = Field(min_length=1, max_length=4096)
+
+
+class CredentialsInput(StrictModel):
+    platform: AuthPlatform
+    cookie: str | None = Field(default=None, max_length=32000)
+    token: str | None = Field(default=None, max_length=32000)
+    app_id: str | None = Field(default=None, max_length=32000)
+    app_secret: str | None = Field(default=None, max_length=32000)
+
+
+class BrowserImportInput(StrictModel):
+    browser: Literal["chrome", "edge"] = "chrome"
+
+
+class BrowserLoginInput(StrictModel):
+    action: Literal["open", "sync", "status", "close"] = "open"
+
+
+class ScheduleInput(StrictModel):
+    action: Literal["start", "stop", "run_now"]
+    topic_id: int | None = Field(default=None, ge=1)
+    interval_minutes: int | None = Field(default=None, ge=1, le=10080)
+
+    @model_validator(mode="after")
+    def interval_requires_topic(self):
+        if self.interval_minutes is not None and self.topic_id is None:
+            raise ValueError("更新采样周期需要话题 ID")
+        return self
+
+
+def redact_agent_fields(value, redact, field=None):
+    # Only stored human-readable fields can contain arbitrary upstream or user input.
+    if isinstance(value, dict):
+        return {key: redact_agent_fields(item, redact, key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_agent_fields(item, redact, field) for item in value]
+    if isinstance(value, str) and field in {"name", "title", "author", "notes", "keywords", "exclude", "url", "work_id"}:
+        result = redact(value)
+        return "" if field == "url" and result != value else result
+    return value
+
+
+def database_fingerprint(path):
+    return hashlib.sha256(os.fsencode(os.path.normcase(Path(path).resolve()))).hexdigest()
+
+
+def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_factory=None, board_fetch=None):
+    db = Database(db_path)
+    fingerprint = database_fingerprint(db.path)
+    vault = Vault(vault_path or db.path.parent / "secrets.json")
+    browser = BrowserLogin(vault)
+    scheduler_options = {}
+    if adapter_factory is not None:
+        scheduler_options["adapter_factory"] = adapter_factory
+    if board_fetch is not None:
+        scheduler_options["board_fetch"] = board_fetch
+
+    @asynccontextmanager
+    async def lifespan(app):
+        db.initialize()
+        app.state.scheduler = Scheduler(db, vault, browser, **scheduler_options)
+        if autostart:
+            app.state.scheduler.start()
+        try:
+            yield
+        finally:
+            app.state.scheduler.stop()
+            browser.close()
+
+    app = FastAPI(title="AI 热点雷达", version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    @app.middleware("http")
+    async def local_requests(request: Request, call_next):
+        origin = request.headers.get("origin")
+        expected_origin = f"{request.url.scheme}://{request.headers.get('host', '')}"
+        forbidden = request.headers.get("sec-fetch-site") == "cross-site" or (origin and origin != expected_origin)
+        if request.url.path.startswith("/api/") and forbidden:
+            response = JSONResponse({"detail": "请从本机面板访问"}, status_code=403)
+        else:
+            try:
+                response = await call_next(request)
+            except Exception:
+                response = JSONResponse({"detail": "本地服务暂时无法完成请求"}, status_code=500)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        # FastAPI's default validation error includes the invalid input, which can be a secret.
+        return JSONResponse({"detail": "请求字段或参数无效"}, status_code=422)
+
+    @app.exception_handler(VaultError)
+    async def vault_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    def get_topic(topic_id):
+        topic = db.topic(topic_id)
+        if topic is None:
+            raise HTTPException(404, "话题不存在")
+        return topic
+
+    def auth_status():
+        status = vault.status()
+        return {"platforms": {name: status[name] for name in PLATFORMS}, "tikhub": status["tikhub"]}
+
+    def agent_output(value):
+        try:
+            redact = vault.redactor()
+        except VaultError:
+            redact = lambda value: "***" if value else ""
+        return redact_agent_fields(value, redact)
+
+    @app.get("/ping")
+    def ping():
+        return {"ok": True, "service": "ai-topic-radar", "version": VERSION}
+
+    @app.get("/api/agent/summary")
+    def agent_summary(topic_id: int | None = None, range: Period = "24h",
+                      top_works: Annotated[int, Query(ge=0, le=50)] = 5):
+        now = now_ts()
+        with db.connect() as conn:
+            if topic_id is None:
+                topics = list(map(topic_row, conn.execute("SELECT * FROM topics ORDER BY id")))
+            else:
+                topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+                if topic is None:
+                    raise HTTPException(404, "话题不存在")
+                topics = [topic]
+            summaries = agent_output([agent_topic_summary(conn, topic, range, top_works, now) for topic in topics])
+        warnings = []
+        selected = {name for topic in topics for name in topic["platforms"]}
+        try:
+            auth = auth_status()
+            for name, status in auth["platforms"].items():
+                if name not in selected:
+                    continue
+                fields = set(status["configured_fields"])
+                if "cookie" not in fields:
+                    alternatives = []
+                    if {"app_id", "app_secret"} <= fields:
+                        alternatives.append("开放平台")
+                    if auth["tikhub"]["configured"]:
+                        alternatives.append("TikHub")
+                    fallback = "、".join(alternatives) if alternatives else "公开渠道"
+                    warnings.append({"platform": name, "code": "missing_login",
+                                     "message": f"{name} 缺少网页登录凭证，当前可尝试{fallback}，覆盖可能受限。"})
+                elif status["verified_ok"] is False:
+                    warnings.append({"platform": name, "code": "unverified_login",
+                                     "message": f"{name} 上次认证未通过，请在面板内检查登录或应用权限。"})
+        except VaultError:
+            auth = {"platforms": {}, "tikhub": None}
+            warnings.append({"platform": None, "code": "unavailable",
+                             "message": "本地凭证文件无法读取，暂时无法判断认证覆盖。"})
+        return {"range": range, "generated_at": now, "topics": summaries, "auth": auth,
+                "auth_warnings": warnings, "markdown": agent_digest(range, summaries, warnings)}
+
+    @app.get("/api/schedule")
+    def schedule(request: Request, limit_runs: Annotated[int, Query(ge=1, le=100)] = 10):
+        expected = request.headers.get("X-Radar-Database")
+        if expected is not None and expected != fingerprint:
+            raise HTTPException(409, "面板使用了其他数据库")
+        return agent_output(app.state.scheduler.schedule_status(limit_runs))
+
+    @app.post("/api/schedule")
+    def control_schedule(body: ScheduleInput):
+        scheduler = app.state.scheduler
+        if body.topic_id is not None:
+            topic = get_topic(body.topic_id)
+            changes = {}
+            if body.interval_minutes is not None:
+                changes["interval_minutes"] = body.interval_minutes
+            if body.action in ("start", "stop"):
+                if topic["status"] != "archived" or body.action == "start":
+                    changes["status"] = "active" if body.action == "start" else "paused"
+            if changes and db.update_topic(body.topic_id, changes) is None:
+                raise HTTPException(404, "话题不存在")
+        elif body.action == "start":
+            scheduler.start()
+        elif body.action == "stop":
+            scheduler.pause()
+        tasks = []
+        if body.action == "run_now":
+            tasks = scheduler.trigger_all() if body.topic_id is None else [scheduler.trigger(body.topic_id)]
+        return agent_output(scheduler.schedule_status()) | {
+            "action": body.action, "topic_id": body.topic_id, "tasks": tasks}
+
+    @app.get("/api/overview")
+    def overview():
+        now = now_ts()
+        with db.connect() as conn:
+            topics = [topic | topic_summary(conn, topic, now) for topic in
+                      map(topic_row, conn.execute("SELECT * FROM topics ORDER BY id"))]
+            tracked = conn.execute("""SELECT COUNT(*) FROM (SELECT DISTINCT tw.platform,tw.work_id
+                FROM topic_works tw JOIN topics t ON t.id=tw.topic_id
+                JOIN json_each(t.platforms_json) p ON p.value=tw.platform)""").fetchone()[0]
+        try:
+            auth = auth_status()
+        except VaultError:
+            auth = {"platforms": {}, "error": "本地凭证文件无法读取"}
+        return agent_output({"generated_at": now, "topics": topics, "auth": auth,
+                             "metrics": {"tracked_works": tracked,
+                                         "active_topics": sum(topic["status"] == "active" for topic in topics),
+                                         "delta_engagement": sum(topic["delta_engagement"] for topic in topics)},
+                             "scheduler": app.state.scheduler.status()})
+
+    @app.get("/api/topics")
+    def topics():
+        return agent_output(db.topics())
+
+    @app.post("/api/topics", status_code=201)
+    def create_topic(body: TopicInput):
+        try:
+            topic = db.create_topic(**body.model_dump())
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "话题名已存在") from None
+        return agent_output(topic)
+
+    @app.post("/api/topics/sample", status_code=202)
+    def sample_all():
+        return {"tasks": app.state.scheduler.trigger_all()}
+
+    @app.get("/api/sampling/{task_id}")
+    def sample_status(task_id: str):
+        task = app.state.scheduler.task(task_id)
+        if task is None:
+            raise HTTPException(404, "采样任务不存在")
+        return task
+
+    @app.get("/api/topics/{topic_id}")
+    def read_topic(topic_id: int):
+        return agent_output(get_topic(topic_id))
+
+    @app.patch("/api/topics/{topic_id}")
+    def update_topic(topic_id: int, body: TopicPatch):
+        get_topic(topic_id)
+        changes = body.model_dump(exclude_unset=True)
+        try:
+            topic = db.update_topic(topic_id, changes)
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "话题名已存在") from None
+        if topic is None:
+            raise HTTPException(404, "话题不存在")
+        return agent_output(topic)
+
+    @app.delete("/api/topics/{topic_id}", status_code=204)
+    def delete_topic(topic_id: int):
+        if not db.delete_topic(topic_id):
+            raise HTTPException(404, "话题不存在")
+
+    @app.post("/api/topics/{topic_id}/pin-work", status_code=201)
+    def pin_work(topic_id: int, body: PinInput):
+        get_topic(topic_id)
+        try:
+            work = parse_work_url(body.url)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        with db.connect(write=True) as conn:
+            topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+            if topic is None:
+                raise HTTPException(404, "话题不存在")
+            if work.platform not in topic["platforms"]:
+                raise HTTPException(409, "请先在话题设置中启用该平台")
+            db.attach(conn, topic_id, work, now_ts(), pinned=True)
+            aggregate_topic(conn, topic)
+        return agent_output({"topic_id": topic_id, "platform": work.platform, "work_id": work.work_id,
+                             "url": work.url, "pinned": True})
+
+    @app.post("/api/topics/{topic_id}/sample", status_code=202)
+    def sample(topic_id: int):
+        get_topic(topic_id)
+        return app.state.scheduler.trigger(topic_id)
+
+    @app.get("/api/topics/{topic_id}/curves")
+    def curve(topic_id: int, range: Period = "7d", granularity: Granularity = "hour",
+              metric: Metric = "normalized_index", platforms: str | None = None):
+        topic = get_topic(topic_id)
+        selected = dict.fromkeys(part.strip() for part in platforms.split(",")) if platforms else topic["platforms"]
+        if any(name not in PLATFORMS for name in selected):
+            raise HTTPException(422, "平台参数无效")
+        selected = [name for name in selected if name in topic["platforms"]]
+        with db.connect() as conn:
+            return curves(conn, topic, range, granularity, metric, selected)
+
+    @app.get("/api/topics/{topic_id}/works")
+    def works(topic_id: int, platform: Platform | None = None, bucket_ts: Annotated[int | None, Query(ge=0,
+              le=2**53-1)] = None, granularity: Granularity = "hour",
+              sort: Literal["delta", "total", "newest"] = "delta", limit: Annotated[int, Query(ge=1, le=500)] = 50,
+              metric: Metric = "delta_engagement"):
+        topic = get_topic(topic_id)
+        selected = [p for p in topic["platforms"] if platform is None or p == platform]
+        with db.connect() as conn:
+            return {"items": list_works(conn, topic, selected, granularity, bucket_ts, sort, limit, metric),
+                    "bucket_ts": bucket_ts, "granularity": granularity}
+
+    @app.get("/api/works/{platform}/{work_id}/history")
+    def history(platform: Platform, work_id: str):
+        with db.connect() as conn:
+            work = conn.execute("""SELECT platform,work_id,title,url,author,published FROM tracked_works
+                                    WHERE platform=? AND work_id=?""", (platform, work_id)).fetchone()
+            points = [dict(row) for row in conn.execute("""SELECT ts,views,likes,comments,shares,collects,danmaku,
+                        engagement,raw_source FROM work_metrics WHERE platform=? AND work_id=? ORDER BY ts""",
+                        (platform, work_id))]
+        if work is None and not points:
+            raise HTTPException(404, "作品不存在")
+        return {"work": dict(work) if work else {"platform": platform, "work_id": work_id}, "points": points}
+
+    @app.get("/api/auth/status")
+    def auth():
+        return auth_status()
+
+    @app.post("/api/auth/credentials")
+    def credentials(body: CredentialsInput):
+        fields = body.model_dump(exclude={"platform"}, exclude_none=True)
+        if fields.keys() - set(FIELDS[body.platform]):
+            raise HTTPException(422, "该平台不支持此凭证类型")
+        return vault.save(body.platform, fields)
+
+    @app.post("/api/auth/browser-import/{platform}")
+    def import_cookie(platform: Platform, body: BrowserImportInput | None = Body(default=None)):
+        return vault.import_browser(platform, (body or BrowserImportInput()).browser)
+
+    @app.post("/api/auth/browser-login/{platform}")
+    def browser_login(platform: Platform, body: BrowserLoginInput | None = Body(default=None)):
+        return browser.manage(platform, (body or BrowserLoginInput()).action)
+
+    @app.post("/api/auth/verify/{platform}")
+    def verify(platform: AuthPlatform):
+        expected = vault.credentials(platform)
+        result = verify_credentials(platform, vault, browser)
+        return vault.verified(platform, expected, result)
+
+    @app.get("/api/runs")
+    def runs(limit: Annotated[int, Query(ge=1, le=500)] = 50):
+        return {"items": db.runs(limit)}
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(ROOT / "web" / "index.html", media_type="text/html")
+
+    @app.get("/assets/app.js", include_in_schema=False)
+    def javascript():
+        # Windows MIME registry entries can classify .js files as text/plain.
+        return FileResponse(ROOT / "web" / "app.js", media_type="text/javascript")
+
+    app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
+    return app
+
+
+app = create_app()

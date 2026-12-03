@@ -1,0 +1,11 @@
+{
+  "interval_minutes": 60,
+  "digest_hour": 21,
+  "timezone": "America/New_York",
+  "phone_channel": "ntfy",
+  "bilibili": true,
+  "board_keywords": ["AI", "人工智能", "大模型", "智能体", "大语言模型", "机器人", "GPT", "OpenAI", "Claude", "Anthropic", "Gemini", "DeepSeek", "Grok", "Qwen", "豆包", "千问", "智谱", "可灵", "即梦", "Kimi", "模型幻觉", "人形机器人"],
+  "social_queries": [],
+  "topic_rules": {},
+  "top_n": 5
+}

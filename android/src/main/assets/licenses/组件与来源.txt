@@ -1,0 +1,27 @@
+此应用内嵌 Python 运行时。许可列表中的文本来自上游发布版本。
+
+Chaquopy 17.2.0：MIT
+https://github.com/chaquo/chaquopy/tree/17.2.0
+
+CPython 3.11.17：PSF 许可证和其分发所附的第三方条款
+https://github.com/python/cpython/tree/v3.11.17
+
+Chaquopy 此版 Python 3.11 的原生依赖构建清单
+https://github.com/chaquo/chaquopy/blob/17.2.0/target/python/build.sh
+OpenSSL 3.5.9：Apache 2.0
+SQLite 3.53.4：上游声明其核心代码属于公有领域
+libffi 3.4.4：MIT
+bzip2 1.0.8：bzip2 许可证
+XZ Utils 5.4.6：运行时使用 liblzma，见 XZ-Utils.txt
+
+Chaquopy 启动代码附带 pyelftools 与 setuptools 的许可见同名文件。
+证书包来自 certifi 2026.10.23 与 Mozilla CA 数据，见 certifi.txt 和 MPL-2.0.txt。
+https://github.com/certifi/python-certifi/tree/2026.10.23
+https://github.com/chaquo/chaquopy/blob/17.2.0/product/runtime/src/main/python
+
+tzdata 2026.6：Apache 2.0；版权声明和许可全文见 tzdata 文件。
+https://pypi.org/project/tzdata/2026.6/
+
+Qmsg、热榜快照和各数据平台通过 HTTPS 访问，各服务的条款独立适用。
+https://qmsg.zendee.cn/docs
+https://github.com/solarhell/hot-search-crawler

@@ -1,0 +1,13 @@
+{
+  "name": "ai-topic-radar",
+  "version": "2.0.0",
+  "description": "Analyze traffic curves and manage sampling for local topics.",
+  "author": {"name": "AI Topic Radar contributors"},
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "AI Topic Radar",
+    "shortDescription": "Local traffic analysis for Bilibili, Weibo, Douyin, and Xiaohongshu."
+  }
+}

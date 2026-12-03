@@ -1,0 +1,380 @@
+"""Run the same discovery and revisit pipeline in the service and CLI."""
+import json
+import os
+import subprocess
+import threading
+import time
+import uuid
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from itertools import zip_longest
+
+from .adapters import get_adapter
+from .adapters.public_boards import fetch_public_boards
+from .analytics import aggregate_topic, matches, topic_max_gap
+from .db import now_ts
+from .vault import VaultError
+
+WINDOWS_TASK = "Lux-AI-Topic-Radar-Tracker"
+CRON_MARKER = "# ai-topic-radar-tracker"
+DASHBOARD_URL = "http://127.0.0.1:8765"
+
+
+def os_schedule():
+    windows = os.name == "nt"
+    if windows:
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", f"""
+            $task = Get-ScheduledTask -TaskName '{WINDOWS_TASK}' -TaskPath '\\' `
+                -ErrorVariable trackerProbeError -ErrorAction SilentlyContinue
+            if (-not $task) {{
+                if ($trackerProbeError -and $trackerProbeError[0].CategoryInfo.Category -ne 'ObjectNotFound') {{ exit 1 }}
+                exit 0
+            }}
+            $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop
+            @{{state = [string]$task.State; next_run_at = if ($info.NextRunTime.Year -gt 1900) {{
+                ([DateTimeOffset]$info.NextRunTime).ToUnixTimeSeconds()
+            }}; last_run_at = if ($info.LastRunTime.Year -gt 2000) {{
+                ([DateTimeOffset]$info.LastRunTime).ToUnixTimeSeconds()
+            }}; last_result = $info.LastTaskResult}} | ConvertTo-Json -Compress
+        """]
+    else:
+        command = ["crontab", "-l"]
+    result = {"kind": "windows" if windows else "cron", "detected": None}
+    if windows:
+        result["name"] = WINDOWS_TASK
+    try:
+        probe = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=4,
+                               creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
+        if windows and probe.stdout.strip() and probe.returncode == 0:
+            result.update(json.loads(probe.stdout), detected=True)
+        elif (windows and probe.returncode == 0) or (not windows and probe.returncode == 1
+                                                     and "no crontab" in probe.stderr.lower()):
+            result["detected"] = False
+        elif not windows and probe.returncode == 0:
+            schedules = [" ".join(line.split()[:5]) for line in probe.stdout.splitlines()
+                         if line.rstrip().endswith(CRON_MARKER) and not line.lstrip().startswith("#")]
+            result.update(detected=bool(schedules), expressions=schedules)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return result
+
+
+class Cancelled(Exception):
+    pass
+
+
+def unchanged(value):
+    return value
+
+
+class Scheduler:
+    def __init__(self, db, vault, browser, *, adapter_factory=get_adapter, board_fetch=fetch_public_boards,
+                 tick_seconds=60):
+        self.db, self.vault, self.browser = db, vault, browser
+        self.adapter_factory, self.board_fetch = adapter_factory, board_fetch
+        self.tick_seconds = tick_seconds
+        self.lock = threading.RLock()
+        self.board_lock = threading.Lock()
+        self.board_cache = (0, {})
+        self.stop_event = threading.Event()
+        self.clock_stop = threading.Event()
+        self.clock_lock = threading.Lock()
+        self.tasks, self.pending = {}, {}
+        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="topic")
+        self.thread = None
+        self.next_check_at = None
+
+    def start(self):
+        with self.clock_lock, self.lock:
+            if self.thread is None and not self.stop_event.is_set():
+                self.clock_stop.clear()
+                self.next_check_at = now_ts()
+                self.thread = threading.Thread(target=self._loop, name="tracker-clock", daemon=True)
+                self.thread.start()
+
+    def _loop(self):
+        while not self.clock_stop.is_set():
+            with self.lock:
+                self.next_check_at = now_ts()+self.tick_seconds
+            try:
+                self.trigger_all(force=False)
+            except Exception:
+                # A temporary filesystem or SQLite error should not stop scheduled checks.
+                pass
+            self.clock_stop.wait(self.tick_seconds)
+
+    def pause(self):
+        with self.clock_lock:
+            self.clock_stop.set()
+            if self.thread:
+                self.thread.join()
+            with self.lock:
+                self.thread = None
+                self.next_check_at = None
+
+    def stop(self):
+        self.stop_event.set()
+        self.pause()
+        self.pool.shutdown(wait=True)
+
+    def status(self):
+        with self.lock:
+            return {"running": bool(self.thread and self.thread.is_alive()), "next_check_at": self.next_check_at,
+                    "active_tasks": [dict(self.tasks[key]) for key in self.pending.values()]}
+
+    def schedule_status(self, limit_runs=10):
+        state = self.status()
+        now = now_ts()
+        known = {task["topic_id"] for task in state["active_tasks"]}
+        with self.db.connect() as conn:
+            leases = conn.execute("SELECT topic_id,expires_at FROM tracker_schedule WHERE expires_at>?", (now,))
+            state["active_tasks"].extend(dict(row) | {"state": "running", "source": "other_process"}
+                                         for row in leases if row["topic_id"] not in known)
+        fields = ("id", "topic_id", "platform", "stage", "started_at", "finished_at", "ok",
+                  "items_found", "items_sampled")
+        runs = [{field: row[field] for field in fields} for row in self.db.runs(limit_runs)]
+        topics = [{"topic_id": topic["id"], "name": topic["name"], "status": topic["status"],
+                   "interval_minutes": topic["interval_minutes"], "discover_every_n": topic["discover_every_n"],
+                   "last_sampled_at": topic["last_sampled_at"],
+                   "next_due_at": (max(now, topic["last_sampled_at"] + 60 * topic["interval_minutes"])
+                                   if topic["status"] == "active" else None)}
+                  for topic in self.db.topics()]
+        return state | {"active_topics": sum(topic["status"] == "active" for topic in topics),
+                        "topic_intervals": topics, "recent_runs": runs, "dashboard_url": DASHBOARD_URL,
+                        "os_schedule": os_schedule()}
+
+    def task(self, task_id):
+        with self.lock:
+            return dict(self.tasks[task_id]) if task_id in self.tasks else None
+
+    def trigger(self, topic_id, *, force=True):
+        with self.lock:
+            if topic_id in self.pending:
+                return self.task(self.pending[topic_id])
+            stale = [key for key, task in self.tasks.items() if task["finished_at"] is not None]
+            for key in stale[:-100]:
+                del self.tasks[key]
+            task_id = uuid.uuid4().hex
+            task = {"task_id": task_id, "topic_id": topic_id, "state": "queued", "started_at": None,
+                    "finished_at": None, "message": "等待采样"}
+            self.tasks[task_id] = task
+            self.pending[topic_id] = task_id
+            self.pool.submit(self._run, task_id, topic_id, force)
+            return dict(task)
+
+    def trigger_all(self, *, force=True):
+        now = now_ts()
+        return [self.trigger(topic["id"], force=force) for topic in self.db.topics()
+                if topic["status"] == "active" and
+                (force or topic["last_sampled_at"]+topic["interval_minutes"]*60 <= now)]
+
+    def wait(self, tasks):
+        while True:
+            states = [self.task(task["task_id"]) for task in tasks]
+            if all(task and task["finished_at"] is not None for task in states):
+                return states
+            time.sleep(.1)
+
+    def _update(self, task_id, **values):
+        with self.lock:
+            self.tasks[task_id].update(values)
+
+    def _check(self, lost_claim):
+        if self.stop_event.is_set() or lost_claim.is_set():
+            raise Cancelled
+
+    def _heartbeat(self, topic_id, task_id, done, lost):
+        while not done.wait(30):
+            try:
+                if self.db.renew(topic_id, task_id):
+                    continue
+            except Exception:
+                pass
+            lost.set()
+            return
+
+    def _run(self, task_id, topic_id, force):
+        claimed, completed, discovered = False, False, False
+        done, lost = threading.Event(), threading.Event()
+        state, message = "skipped", "该话题正在采集、已删除或未到采样时间"
+        heartbeat = None
+        start = now_ts()
+        try:
+            self._check(lost)
+            topic = self.db.claim(topic_id, task_id, start, force=force)
+            if topic is None:
+                return
+            claimed = True
+            heartbeat = threading.Thread(target=self._heartbeat, args=(topic_id, task_id, done, lost), daemon=True)
+            heartbeat.start()
+            self._update(task_id, state="running", started_at=start, message="正在回访作品、发现新作与读取榜单")
+            keywords = topic["keywords"]
+            if len(keywords) > 5:
+                pos = (topic["schedule_round"] // topic["discover_every_n"] * 5) % len(keywords)
+                topic["search_keywords"] = (keywords[pos:]+keywords[:pos])[:5]
+            with ThreadPoolExecutor(max_workers=len(topic["platforms"]), thread_name_prefix="platform") as pool:
+                futures = [pool.submit(self._platform, topic, platform, lost) for platform in topic["platforms"]]
+                results = [future.result() for future in futures]
+            discovered = topic["discover"]
+            self._check(lost)
+            self._update(task_id, message="正在更新话题曲线")
+            earliest = min((result[2] for result in results if result[2] is not None), default=start)
+            self._aggregate(topic_id, start, lost, earliest)
+            found = sum(result[0] for result in results)
+            sampled = sum(result[1] for result in results)
+            state, message = "completed", f"发现 {found} 条，记录 {sampled} 条作品采样"
+            completed = True
+        except Cancelled:
+            state, message = "cancelled", "采样已停止"
+        except Exception:
+            state, message = "failed", "采样未完成，请查看采集日志"
+            if claimed:
+                try:
+                    self.db.log_run(topic_id, "全部", "aggregate", "sqlite", start, False, 0, 0, "", "采样轮次异常")
+                except Exception:
+                    pass
+        finally:
+            done.set()
+            if heartbeat:
+                heartbeat.join()
+            try:
+                if claimed:
+                    self.db.finish(topic_id, task_id, now_ts(), completed=completed, discovered=discovered)
+            except Exception:
+                state, message = "failed", "采样状态无法写入数据库"
+            with self.lock:
+                self._update(task_id, state=state, message=message, finished_at=now_ts())
+                self.pending.pop(topic_id, None)
+
+    def _aggregate(self, topic_id, start, lost, earliest):
+        from .db import topic_row
+
+        with self.db.connect(write=True) as conn:
+            self._check(lost)
+            topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+            if topic is None:
+                raise Cancelled
+            # A new observation can backfill buckets before the previous round.
+            count = aggregate_topic(conn, topic, max(0, min(start-topic_max_gap(topic), earliest)))
+        self.db.log_run(topic_id, "全部", "aggregate", "sqlite", start, True, count, 0, "", f"更新 {count} 个小时／日桶")
+
+    def _platform(self, topic, platform, lost):
+        start = now_ts()
+        try:
+            redact = self.vault.redactor()
+        except VaultError:
+            redact = unchanged
+        try:
+            with self.adapter_factory(platform, self.vault, self.browser) as adapter:
+                self._board(topic, platform, adapter, lost, redact)
+                seen, sampled = self._resample(topic, platform, adapter, lost, redact)
+                found = 0
+                earliest = None
+                if topic["discover"]:
+                    found, added, earliest = self._discover(topic, platform, adapter, seen, lost, redact)
+                    sampled += added
+                return found, sampled, earliest
+        except Cancelled:
+            raise
+        except Exception:
+            self.db.log_run(topic["id"], platform, "resample", "unavailable", start, False, 0, 0, "", "平台采集异常")
+            return 0, 0, None
+
+    def _board(self, topic, platform, adapter, lost, redact):
+        started = now_ts()
+        self._check(lost)
+        response = adapter.collect("board", started)
+        items, provider = response.items, response.adapter
+        notes = list(response.notes)
+        if not items and platform != "B站":
+            with self.board_lock:
+                stamp, data = self.board_cache
+                if started-stamp >= 60:
+                    try:
+                        data = self.board_fetch(started)
+                    except Exception:
+                        data = {}
+                    self.board_cache = now_ts(), data
+            items, note = data.get(platform, ([], "公开热榜暂时不可用"))
+            notes.append(note)
+            provider = "public_boards"
+        self._check(lost)
+        if items:
+            self.db.save_boards([replace(item, title=redact(item.title)) for item in items])
+        matched = sum(matches(item.title, topic) for item in items)
+        if items:
+            notes.append(f"热榜命中 {matched}/{len(items)}")
+        self._log(topic["id"], platform, "board", started, provider, bool(items), matched, 0, notes)
+
+    def _resample(self, topic, platform, adapter, lost, redact):
+        started = now_ts()
+        token = topic["id"]
+        queues = self.db.resampling_queue(token, platform, started)
+        # Every tier gets a chance early in the round, even if the hot queue is large.
+        rows = [item for group in zip_longest(*queues.values()) for item in group if item]
+        seen = set()
+        adapters, notes = Counter(), Counter()
+        for row in rows:
+            self._check(lost)
+            key = row["work_id"]
+            result = adapter.collect("resample", row)
+            notes.update(result.notes)
+            self._check(lost)
+            ts = now_ts()
+            with self.db.connect(write=True) as conn:
+                sampled = False
+                if result.items:
+                    item = result.items[0]
+                    self.db.attach(conn, token, self._clean(replace(item, work_id=key), redact), ts)
+                    sampled = self.db.store_metric(conn, platform, key, ts, item.metrics, result.adapter)
+                self.db.record_attempt(conn, token, platform, key, ts, sampled)
+            if sampled:
+                seen.add(key)
+                adapters[result.adapter] += 1
+            self.stop_event.wait(.08)
+        detail = [f"{name} {len(queue)}" for name, queue in queues.items() if queue]
+        detail.extend(note if count == 1 else f"{note} ×{count}" for note, count in notes.most_common(5))
+        if not rows:
+            detail.append("本轮没有到期作品")
+        provider = "+".join(adapters) or ("unavailable" if rows else "queue")
+        self._log(token, platform, "resample", started, provider, not rows or bool(seen), len(rows), len(seen), detail)
+        return seen, len(seen)
+
+    def _discover(self, topic, platform, adapter, seen, lost, redact):
+        started = now_ts()
+        self._check(lost)
+        result = adapter.collect("discover", topic)
+        self._check(lost)
+        added, sampled, earliest = 0, 0, None
+        ts = now_ts()
+        with self.db.connect(write=True) as conn:
+            for item in result.items:
+                if not matches(f"{item.title} {item.description}", topic):
+                    continue
+                existing = conn.execute("""SELECT 1 FROM topic_works WHERE topic_id=? AND platform=? AND work_id=?""",
+                                        (topic["id"], platform, item.work_id)).fetchone()
+                if existing is None:
+                    old = conn.execute("SELECT MIN(ts) FROM work_metrics WHERE platform=? AND work_id=?",
+                                       (platform, item.work_id)).fetchone()[0]
+                    if old is not None:
+                        earliest = old if earliest is None else min(old, earliest)
+                self.db.attach(conn, topic["id"], self._clean(item, redact), ts)
+                added += existing is None
+                if item.work_id not in seen and self.db.store_metric(conn, platform, item.work_id, ts,
+                                                                    item.metrics, result.adapter):
+                    self.db.record_attempt(conn, topic["id"], platform, item.work_id, ts, True)
+                    sampled += 1
+        notes = list(result.notes)
+        if not result.items and platform != "B站":
+            notes.append("作品发现不可用时仍记录公开热榜")
+        self._log(topic["id"], platform, "discover", started, result.adapter, result.ok, added, sampled, notes)
+        return added, sampled, earliest
+
+    @staticmethod
+    def _clean(item, redact):
+        return replace(item, title=redact(item.title), author=redact(item.author), url=redact(item.url))
+
+    def _log(self, topic_id, platform, stage, start, provider, ok, found, sampled, notes):
+        auth = "凭证通道" if any(p in provider.split("+") for p in ("cookie", "browser", "open_api", "tikhub")) else "公开或降级"
+        self.db.log_run(topic_id, platform, stage, provider, start, ok, found, sampled, auth, "；".join(notes)[:500])

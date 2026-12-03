@@ -1,0 +1,182 @@
+import { spawn } from 'node:child_process'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+export const name = 'dsh-ai-topic-radar'
+export const inject = ['tools']
+
+const periods = ['24h', '7d', '30d', 'all']
+const platforms = ['B站', '微博', '抖音', '小红书']
+const metrics = ['normalized_index', 'delta_engagement', 'total_engagement',
+  'delta_comments', 'delta_views', 'delta_likes', 'board_rank']
+const topicId = { type: 'integer', minimum: 1, description: 'Local radar topic ID.' }
+const options = values => ({ type: 'string', enum: values })
+const platformList = { type: 'array', minItems: 1, maxItems: 4, items: options(platforms) }
+
+function configOf(config) {
+  const url = new URL(config.url ?? 'http://127.0.0.1:8765')
+  if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname) ||
+      url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('Radar URL must be a loopback HTTP origin.')
+  }
+  const startSeconds = config.startSeconds ?? 60
+  if (!Number.isFinite(startSeconds) || startSeconds <= 0 || startSeconds > 600) {
+    throw new Error('startSeconds must be greater than zero and at most 600.')
+  }
+  const defaultRange = config.defaultRange ?? '24h'
+  if (!periods.includes(defaultRange)) throw new Error('Invalid defaultRange.')
+  const startCommand = config.startCommand || null
+  if (startCommand !== null && typeof startCommand !== 'string' &&
+      !(Array.isArray(startCommand) && startCommand[0] && startCommand.every(part => typeof part === 'string'))) {
+    throw new Error('startCommand must be a shell string or an executable and arguments array.')
+  }
+  return { url, startCommand, startCwd: config.startCwd || undefined, startSeconds, defaultRange }
+}
+
+function withCancellation(promise, signal) {
+  if (!signal) return promise
+  // The startup is shared. Abandon this caller without interrupting other tools.
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
+function localClient(config) {
+  let startup
+
+  async function ping(signal, timeout = 1500) {
+    const probe = AbortSignal.timeout(timeout)
+    const combined = signal ? AbortSignal.any([probe, signal]) : probe
+    let response
+    try {
+      response = await fetch(new URL('/ping', config.url), { signal: combined, redirect: 'manual' })
+    } catch {
+      signal?.throwIfAborted()
+      return false
+    }
+    const payload = response.ok ? await response.json().catch(() => null) : null
+    signal?.throwIfAborted()
+    if (payload?.ok === true && payload.service === 'ai-topic-radar') return true
+    throw new Error('The configured port is responding with a different service.')
+  }
+
+  async function start() {
+    const command = config.startCommand
+    const [file, ...args] = Array.isArray(command) ? command : [command]
+    const child = spawn(file, args, { cwd: config.startCwd, shell: typeof command === 'string',
+      detached: true, windowsHide: true, stdio: 'ignore' })
+    let failed = false
+    child.once('error', () => { failed = true })
+    child.once('exit', (code, signal) => { if (code !== 0 || signal) failed = true })
+    child.unref()
+    const deadline = Date.now() + config.startSeconds * 1000
+    for (;;) {
+      if (failed) throw new Error('The Radar start command failed. Check startCommand and startCwd.')
+      const remaining = Math.floor(deadline - Date.now())
+      if (remaining <= 0) throw new Error('Radar did not become ready before the startup timeout.')
+      if (await ping(undefined, Math.min(remaining, 1500))) return
+      await sleep(Math.min(200, Math.max(0, deadline - Date.now())))
+    }
+  }
+
+  async function ensure(signal) {
+    signal?.throwIfAborted()
+    if (!startup && await ping(signal)) return
+    if (!startup) {
+      if (!config.startCommand) throw new Error('Radar is offline. Start the dashboard or configure startCommand.')
+      startup = start().finally(() => { startup = undefined })
+    }
+    await withCancellation(startup, signal)
+  }
+
+  return async (path, { method = 'GET', query, body, signal } = {}) => {
+    await ensure(signal)
+    const url = new URL(path, config.url)
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value != null) url.searchParams.set(key, String(value))
+    }
+    const timeout = AbortSignal.timeout(30000)
+    const response = await fetch(url, { method, signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+      redirect: 'error', headers: body == null ? undefined : { 'Content-Type': 'application/json' },
+      body: body == null ? undefined : JSON.stringify(body) })
+    if (!response.ok) throw new Error(`Radar API failed (HTTP ${response.status}).`)
+    if (response.status === 204) return { ok: true }
+    return response.json()
+  }
+}
+
+function topicPath(id) {
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error('A positive integer topic_id is required.')
+  return `/api/topics/${id}`
+}
+
+export function apply(ctx, rawConfig = {}) {
+  const config = configOf(rawConfig ?? {})
+  const request = localClient(config)
+  const period = { ...options(periods), default: config.defaultRange }
+  const output = {
+    schema: { type: 'object', additionalProperties: true },
+    render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+  }
+  function register(name, description, properties, required, handler) {
+    ctx.tools.register({
+      name, description, parameters: { type: 'object', additionalProperties: false, properties, required },
+      output,
+      timeoutMs: Math.ceil(config.startSeconds * 1000) + 35000,
+      execute: async (args, exec) => handler(args ?? {}, exec?.signal),
+    })
+  }
+  register('radar_traffic_summary', 'Read traffic phases, peaks, contributions, and a Chinese Markdown briefing.',
+    { topic_id: topicId, period, top_works: { type: 'integer', minimum: 0, maximum: 50, default: 5 } }, [],
+    (args, signal) => request('/api/agent/summary', { signal,
+      query: { topic_id: args.topic_id, range: args.period ?? config.defaultRange, top_works: args.top_works ?? 5 } }))
+
+  register('radar_topic_curves', 'Read a topic’s measured time series. Timestamps are Unix seconds.',
+    { topic_id: topicId, period, granularity: options(['raw', 'hour', 'day']), metric: options(metrics),
+      platforms: platformList }, ['topic_id'],
+    (args, signal) => request(`${topicPath(args.topic_id)}/curves`, { signal,
+      query: { range: args.period ?? config.defaultRange, granularity: args.granularity ?? 'hour',
+        metric: args.metric ?? 'normalized_index', platforms: args.platforms?.join(',') } }))
+
+  const topicFields = {
+    name: { type: 'string', minLength: 1, maxLength: 120 },
+    keywords: { type: 'array', minItems: 1, maxItems: 60, items: { type: 'string' } },
+    exclude: { type: 'array', maxItems: 60, items: { type: 'string' } },
+    platforms: platformList,
+    status: options(['active', 'paused', 'archived']),
+    interval_minutes: { type: 'integer', minimum: 1, maximum: 10080 },
+    discover_every_n: { type: 'integer', minimum: 1, maximum: 48 },
+    notes: { type: 'string', maxLength: 4000 },
+  }
+  register('radar_manage_topic', 'List topics, create with name and keywords, or update/delete an authorized topic by ID.',
+    { action: options(['list', 'create', 'update', 'delete']), topic_id: topicId, ...topicFields }, ['action'],
+    async (args, signal) => {
+      const body = Object.fromEntries(Object.keys(topicFields).filter(key => args[key] != null)
+        .map(key => [key, args[key]]))
+      switch (args.action) {
+        case 'list':
+          return { topics: await request('/api/topics', { signal }) }
+        case 'create':
+          return request('/api/topics', { method: 'POST', body, signal })
+        case 'update':
+          return request(topicPath(args.topic_id), { method: 'PATCH', body, signal })
+        case 'delete':
+          return request(topicPath(args.topic_id), { method: 'DELETE', signal })
+        default:
+          throw new Error('Choose list, create, update or delete.')
+      }
+    })
+
+  register('radar_run_sample', 'Queue a sampling round for one topic or all active topics.',
+    { topic_id: topicId }, [], (args, signal) => request(args.topic_id == null
+      ? '/api/topics/sample' : `${topicPath(args.topic_id)}/sample`, { method: 'POST', signal }))
+
+  register('radar_schedule_status', 'Read sampling state, upcoming checks, topic intervals, and recent runs.',
+    { limit_runs: { type: 'integer', minimum: 1, maximum: 100, default: 10 } }, [],
+    (args, signal) => request('/api/schedule', { signal, query: { limit_runs: args.limit_runs ?? 10 } }))
+
+  register('radar_auth_status', 'Read masked credential coverage and verification status.',
+    {}, [], (_args, signal) => request('/api/auth/status', { signal }))
+}

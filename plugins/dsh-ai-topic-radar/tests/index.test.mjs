@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { apply, inject, name } from '../lib/index.js'
+
+function tools(config) {
+  const definitions = new Map()
+  apply({ tools: { register: definition => definitions.set(definition.name, definition) } }, config)
+  return definitions
+}
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  return `http://127.0.0.1:${server.address().port}`
+}
+
+function json(response, data, status = 200) {
+  response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data))
+}
+
+const ping = { ok: true, service: 'ai-topic-radar', version: '2.0.0' }
+
+test('registers six Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
+  const seen = []
+  const masked = { platforms: { 'B站': { configured: true, masked_preview: 'cookie=***' } } }
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1')
+    const path = url.pathname
+    if (path === '/ping') return json(response, ping)
+    assert.equal(request.headers.cookie, undefined)
+    assert.equal(request.headers.authorization, undefined)
+    let bytes = ''
+    for await (const chunk of request) bytes += chunk
+    const input = { method: request.method, path, query: Object.fromEntries(url.searchParams),
+      body: bytes ? JSON.parse(bytes) : null }
+    seen.push(input)
+    if (path === '/api/topics' && request.method === 'GET') return json(response, [{ id: 17 }])
+    if (request.method === 'DELETE') return response.writeHead(204).end()
+    if (path === '/api/auth/status') return json(response, masked)
+    return json(response, input)
+  })
+  const definitions = tools({ url: await listen(server) })
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  assert.equal(name, 'dsh-ai-topic-radar')
+  assert.deepEqual(inject, ['tools'])
+  assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_topic_curves',
+    'radar_manage_topic', 'radar_run_sample', 'radar_schedule_status', 'radar_auth_status'])
+  for (const definition of definitions.values()) {
+    assert.equal(definition.parameters.type, 'object')
+    assert.equal(definition.parameters.additionalProperties, false)
+    assert.equal(definition.output.schema.type, 'object')
+    assert.deepEqual(definition.output.render({}, { ok: true }),
+      [{ type: 'text', text: '{"ok":true}' }])
+  }
+  const call = (tool, args) => definitions.get('radar_' + tool).execute(args)
+  assert.deepEqual((await call('traffic_summary', {})).query, { range: '24h', top_works: '5' })
+  assert.deepEqual((await call('traffic_summary', { topic_id: 17, period: '7d', top_works: 0 })).query,
+    { topic_id: '17', range: '7d', top_works: '0' })
+  assert.deepEqual(await call('topic_curves', { topic_id: 17, platforms: ['B站', '微博'] }),
+    { method: 'GET', path: '/api/topics/17/curves',
+      query: { range: '24h', granularity: 'hour', metric: 'normalized_index', platforms: 'B站,微博' }, body: null })
+  assert.deepEqual(await call('manage_topic', { action: 'list' }), { topics: [{ id: 17 }] })
+  const created = await call('manage_topic', { action: 'create', name: 'AI', keywords: ['AI'], extra: 'ignored' })
+  assert.deepEqual(created, { method: 'POST', path: '/api/topics', query: {}, body: { name: 'AI', keywords: ['AI'] } })
+  assert.deepEqual(await call('manage_topic', { action: 'update', topic_id: 17, exclude: [], interval_minutes: 45 }),
+    { method: 'PATCH', path: '/api/topics/17', query: {}, body: { exclude: [], interval_minutes: 45 } })
+  assert.deepEqual(await call('manage_topic', { action: 'delete', topic_id: 17 }), { ok: true })
+  assert.equal(seen.at(-1).path, '/api/topics/17')
+  assert.equal((await call('run_sample', {})).path, '/api/topics/sample')
+  assert.deepEqual(await call('run_sample', { topic_id: 17 }),
+    { method: 'POST', path: '/api/topics/17/sample', query: {}, body: null })
+  assert.deepEqual(await call('schedule_status', { limit_runs: 3 }),
+    { method: 'GET', path: '/api/schedule', query: { limit_runs: '3' }, body: null })
+  assert.deepEqual(await call('auth_status', {}), masked)
+  await assert.rejects(call('topic_curves', { topic_id: '../auth' }), /positive integer/)
+})
+
+test('parallel calls start a missing dashboard once and wait for its ping', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'radar-dsh-'))
+  const marker = join(directory, 'starts.txt')
+  const reservation = createServer()
+  const url = await listen(reservation)
+  await new Promise(resolve => reservation.close(resolve))
+  const code = `
+    const fs = require('node:fs');
+    fs.appendFileSync('starts.txt', process.pid + '\\n');
+    setTimeout(() => require('node:http').createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(req.url === '/ping'
+        ? ${JSON.stringify(ping)} : { served: req.url }));
+    }).listen(${new URL(url).port}, '127.0.0.1'), 200);
+    setTimeout(() => process.exit(0), 8000);
+  `
+  t.after(async () => {
+    const pids = await readFile(marker, 'utf8').catch(() => '')
+    for (const pid of pids.trim().split(/\s+/).filter(Boolean)) {
+      try { process.kill(Number(pid)) } catch (error) { if (error.code !== 'ESRCH') throw error }
+    }
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  })
+  const definitions = tools({ url, startCommand: [process.execPath, '-e', code],
+    startCwd: directory, startSeconds: 5, defaultRange: '30d' })
+  const summary = definitions.get('radar_traffic_summary')
+  const schedule = definitions.get('radar_schedule_status')
+  const cancelled = new AbortController()
+  const cancelledCall = summary.execute({}, { signal: cancelled.signal })
+  setTimeout(() => cancelled.abort(), 75).unref()
+  const [brief, status] = await Promise.all([summary.execute({}), schedule.execute({}),
+    assert.rejects(cancelledCall, { name: 'AbortError' })])
+  assert.equal(brief.served, '/api/agent/summary?range=30d&top_works=5')
+  assert.equal(status.served, '/api/schedule?limit_runs=10')
+  assert.equal((await readFile(marker, 'utf8')).trim().split('\n').length, 1)
+})
+
+test('offline and wrong-service probes fail clearly and never call API routes', async t => {
+  const server = createServer((request, response) => {
+    assert.equal(request.url, '/ping')
+    json(response, { ok: true, service: 'other' })
+  })
+  const url = await listen(server)
+  const auth = tools({ url }).get('radar_auth_status')
+  await assert.rejects(auth.execute({}), /different service/)
+  await new Promise(resolve => server.close(resolve))
+  await assert.rejects(auth.execute({}), /offline/)
+  assert.throws(() => tools({ url: 'http://external.example' }), /loopback/)
+})

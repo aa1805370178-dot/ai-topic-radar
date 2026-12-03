@@ -1,0 +1,10 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ai-topic-radar",
+  "displayName": "AI Topic Radar",
+  "version": "2.0.0",
+  "description": "Analyze local cross-platform traffic, compare trends and peaks, and check scheduled sampling.",
+  "author": {"name": "AI Topic Radar contributors"},
+  "logo": "plugins/dsh-ai-topic-radar/icon.svg",
+  "suggestedPrompts": ["汇报所有话题最近 24 小时的流量走势与认证覆盖"]
+}

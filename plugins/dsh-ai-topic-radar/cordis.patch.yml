@@ -1,0 +1,9 @@
+- insert:
+    - id: ai-topic-radar
+      name: dsh-ai-topic-radar
+      config:
+        url: http://127.0.0.1:8765
+        startCommand: ""
+        startCwd: ""
+        startSeconds: 60
+        defaultRange: "24h"

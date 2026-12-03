@@ -2,10 +2,14 @@
 import json
 import os
 import re
+import socket
+import subprocess
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, quote_plus
 
@@ -178,7 +182,12 @@ class Vault:
                     if same_domain(cookie.domain, host) and not cookie.is_expired():
                         cookies[cookie.name] = cookie.value
         except Exception:
+            if os.name == "nt":
+                raise VaultError("无法读取 Chrome／Edge 的 Cookie，可能受 Windows 浏览器加密保护。"
+                                 "请使用「打开浏览器登录」，或手动粘贴 Cookie") from None
             raise VaultError("无法读取浏览器 Cookie。可关闭 Chrome／Edge 后重试，或使用扫码登录、手动粘贴") from None
+        if not cookies and os.name == "nt":
+            raise VaultError("没有找到可导入的 Cookie，请使用「打开浏览器登录」后同步，或手动粘贴 Cookie")
         return self._save_cookies(platform, cookies, browser)
 
     def _save_cookies(self, platform, cookies, source):
@@ -202,15 +211,23 @@ def same_domain(value, domain):
     return host == domain or host.endswith("." + domain)
 
 
-def browser_options():
-    paths = (("ProgramFiles", "Google/Chrome/Application/chrome.exe"),
-             ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
-             ("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"),
-             ("ProgramFiles", "Microsoft/Edge/Application/msedge.exe"))
-    for key, suffix in paths:
-        if os.getenv(key) and (exe := Path(os.environ[key]) / suffix).is_file():
-            return {"executable_path": str(exe)}
-    return {"channel": "chrome"}
+def windows_browser():
+    if os.name != "nt":
+        return None
+
+    import winreg
+
+    for suffix in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe"):
+        for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            if os.getenv(key) and (exe := Path(os.environ[key]) / suffix).is_file():
+                return exe
+        app_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + Path(suffix).name
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            with suppress(OSError):
+                with winreg.OpenKey(hive, app_path) as key:
+                    value, _ = winreg.QueryValueEx(key, "")
+                if isinstance(value, str) and (exe := Path(os.path.expandvars(value.strip('"')))).is_file():
+                    return exe
 
 
 @contextmanager
@@ -218,9 +235,12 @@ def browser_context(path, *, headless):
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
-        options = browser_options()
-        if options.get("channel") == "chrome" and Path(playwright.chromium.executable_path).is_file():
-            options = {}
+        executable = windows_browser()
+        options = {}
+        if executable:
+            options["executable_path"] = str(executable)
+        elif not Path(playwright.chromium.executable_path).is_file():
+            options["channel"] = "chrome"
         context = playwright.chromium.launch_persistent_context(
             path, headless=headless, timeout=15000, **options)
         try:
@@ -230,6 +250,171 @@ def browser_context(path, *, headless):
                 context.close()
             except Exception:
                 pass
+
+
+def show_windows_browser(pid):
+    """Restore and activate the browser's top-level window on its desktop."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = (callback_type, wintypes.LPARAM)
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.IsIconic.argtypes = (wintypes.HWND,)
+    user32.ShowWindowAsync.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+    visible = False
+
+    @callback_type
+    def visit(window, _):
+        nonlocal visible
+        owner = wintypes.DWORD()
+        window_thread = user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value != pid or user32.GetWindow(window, 4):  # GW_OWNER
+            return True
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(window, name, len(name))
+        if name.value != "Chrome_WidgetWin_1" or not user32.GetWindowTextLengthW(window):
+            return True
+        if not user32.IsWindowVisible(window) or user32.IsIconic(window):
+            user32.ShowWindowAsync(window, 9)  # SW_RESTORE
+            return True
+        user32.SetForegroundWindow(window)
+        foreground = user32.GetForegroundWindow()
+        if foreground and foreground != window:
+            foreground_thread = user32.GetWindowThreadProcessId(foreground, None)
+            current_thread = threading.get_native_id()
+            # The hidden server may need to share the foreground input queue for activation.
+            with ExitStack() as input_queues:
+                for thread in dict.fromkeys((foreground_thread, window_thread)):
+                    if thread and thread != current_thread and user32.AttachThreadInput(current_thread, thread, True):
+                        input_queues.callback(user32.AttachThreadInput, current_thread, thread, False)
+                if user32.GetForegroundWindow() != window:
+                    user32.BringWindowToTop(window)
+                    user32.SetForegroundWindow(window)
+        visible = True
+        return False
+
+    user32.EnumWindows(visit, 0)
+    return visible
+
+
+def stop_windows_browser(process):
+    try:
+        process.wait(timeout=3)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    # A stalled browser may have renderers and other subprocesses still using the profile.
+    with suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=subprocess.CREATE_NO_WINDOW, timeout=3, check=False)
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=2)
+
+
+@dataclass(frozen=True)
+class LoginBrowser:
+    cookies: Callable[[], list[dict]]
+    focus: Callable[[], object]
+    wait: Callable[[], bool]
+
+
+def cdp_port_listening(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=.2):
+            return True
+    except OSError:
+        return False
+
+
+@contextmanager
+def login_context(profile, url, stop):
+    from playwright.sync_api import Error, sync_playwright
+
+    executable = windows_browser()
+    if not executable:
+        with browser_context(profile, headless=False) as context:
+            page = context.pages[0] if context.pages else context.new_page()
+            with suppress(Error):
+                page.goto(url, timeout=12000, wait_until="domcontentloaded")
+
+            def focus_window():
+                if pages := context.pages:
+                    pages[0].bring_to_front()
+
+            def wait_for_window():
+                if not (pages := context.pages):
+                    return False
+                page = pages[0]
+                try:
+                    page.wait_for_timeout(250)
+                except Error:
+                    if not page.is_closed():
+                        raise
+                return bool(context.pages)
+
+            yield LoginBrowser(context.cookies, focus_window, wait_for_window)
+        return
+
+    profile = profile.resolve()
+    profile.mkdir(parents=True, exist_ok=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    startup = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=1)  # SW_SHOWNORMAL
+    process = subprocess.Popen(
+        [str(executable), f"--user-data-dir={profile}", f"--remote-debugging-port={port}",
+         "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
+         "--new-window", url],
+        startupinfo=startup, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with ExitStack() as stack:
+            playwright = None
+            browser = None
+
+            def connect():
+                nonlocal playwright, browser
+                if playwright is None:
+                    playwright = stack.enter_context(sync_playwright())
+                if browser is None or not browser.is_connected():
+                    browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=1000)
+                return browser
+
+            try:
+                deadline = time.monotonic() + 15
+                while not stop.is_set() and time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        raise VaultError("无法打开本地 Chrome／Edge，请关闭正在使用此登录配置的浏览器后重试")
+                    if show_windows_browser(process.pid) and cdp_port_listening(port):
+                        break
+                    stop.wait(.1)
+                else:
+                    if stop.is_set():
+                        yield None
+                        return
+                    raise VaultError("未能连接到可见的 Chrome／Edge 窗口，请在已登录的 Windows 桌面中重试")
+
+                yield LoginBrowser(lambda: connect().contexts[0].cookies(),
+                                   lambda: show_windows_browser(process.pid),
+                                   lambda: not stop.wait(.25) and process.poll() is None)
+            finally:
+                if process.poll() is None and (browser is not None or cdp_port_listening(port)):
+                    with suppress(Error):
+                        connect().new_browser_cdp_session().send("Browser.close")
+    finally:
+        stop_windows_browser(process)
 
 
 class BrowserLogin:
@@ -244,12 +429,15 @@ class BrowserLogin:
     def manage(self, platform, action):
         with self.lock:
             session = self.sessions.get(platform)
-            if action == "open" and (not session or not session["thread"].is_alive()):
-                session = {"state": "opening", "message": "正在打开浏览器", "sync": threading.Event(),
-                           "stop": threading.Event()}
-                session["thread"] = threading.Thread(target=self._login, args=(platform, session), daemon=True)
-                self.sessions[platform] = session
-                session["thread"].start()
+            if action == "open":
+                if not session or not session["thread"].is_alive():
+                    session = {"state": "opening", "message": "正在打开浏览器", "sync": threading.Event(),
+                               "stop": threading.Event(), "focus": threading.Event()}
+                    session["thread"] = threading.Thread(target=self._login, args=(platform, session), daemon=True)
+                    self.sessions[platform] = session
+                    session["thread"].start()
+                elif session["state"] == "ready":
+                    session["focus"].set()
             if not session:
                 return {"state": "closed", "message": "请先打开浏览器登录"}
             if action == "sync" and session["state"] == "ready":
@@ -270,28 +458,33 @@ class BrowserLogin:
             return
         try:
             stored = False
-            with browser_context(self.vault.profiles / PLATFORMS[platform], headless=False) as context:
-                page = context.pages[0] if context.pages else context.new_page()
-                try:
-                    page.goto(url, timeout=12000, wait_until="domcontentloaded")
-                except Exception:
-                    pass
-                self._state(session, "ready", "请在浏览器完成登录，再点击保存并同步 Cookie")
-                while not session["stop"].is_set() and not page.is_closed():
+            from playwright.sync_api import Error
+
+            with login_context(self.vault.profiles / PLATFORMS[platform], url, session["stop"]) as browser:
+                if browser is not None and not session["stop"].is_set():
+                    self._state(session, "ready", "请在浏览器完成登录，再点击保存并同步 Cookie")
+                while browser is not None and not session["stop"].is_set():
+                    if session["focus"].is_set():
+                        session["focus"].clear()
+                        with suppress(Error):
+                            browser.focus()
                     if session["sync"].is_set():
                         session["sync"].clear()
                         try:
                             hosts = (domain, "weibo.cn") if platform == "微博" else (domain,)
-                            cookies = {row["name"]: row["value"] for row in context.cookies()
+                            cookies = {row["name"]: row["value"] for row in browser.cookies()
                                        if any(same_domain(row["domain"], host) for host in hosts)
                                        and (row["expires"] == -1 or row["expires"] > time.time())}
                             self.vault._save_cookies(platform, cookies, "playwright")
                         except VaultError as exc:
                             self._state(session, "ready", str(exc))
+                        except Error:
+                            self._state(session, "ready", "暂时无法读取登录浏览器的 Cookie，请重试")
                         else:
                             stored = True
                             break
-                    page.wait_for_timeout(250)
+                    if not browser.wait():
+                        break
             if stored:
                 from .adapters import verify_credentials
 
@@ -306,6 +499,8 @@ class BrowserLogin:
                 self._state(session, "saved", message)
             else:
                 self._state(session, "closed", "浏览器已关闭")
+        except VaultError as exc:
+            self._state(session, "error", str(exc))
         except Exception:
             self._state(session, "error", "无法打开本地 Chrome／Edge，或浏览器配置正在使用")
         finally:
@@ -330,5 +525,6 @@ class BrowserLogin:
             sessions = list(self.sessions.values())
             for session in sessions:
                 session["stop"].set()
+        deadline = time.monotonic() + 20
         for session in sessions:
-            session["thread"].join(timeout=3)
+            session["thread"].join(timeout=max(0, deadline - time.monotonic()))

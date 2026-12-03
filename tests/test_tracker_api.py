@@ -2,8 +2,9 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -11,6 +12,7 @@ from tracker.adapters.base import AuthCheckResult, BoardEntry, Collection, Metri
 from tracker.analytics import aggregate_topic
 from tracker.db import DAY, HOUR, Database, now_ts
 from tracker.server import create_app
+from tracker.vault import LoginBrowser
 
 WORK_ID = "BV1Ab411c7ZZ"
 URL = f"https://www.bilibili.com/video/{WORK_ID}"
@@ -258,3 +260,52 @@ class TrackerAPITests(unittest.TestCase):
             self.assertTrue(model["scheduler"]["running"])
             self.assertGreater(model["topics"][0]["last_sampled_at"], 0)
         self.assertFalse(app.state.scheduler.status()["running"])
+
+    def test_browser_login_api_syncs_and_verifies_without_exposing_cookie(self):
+        secret = "browser-session-private"
+        cookies = Mock(side_effect=[
+            [],
+            [{"domain": ".bilibili.com", "name": "SESSDATA", "value": secret, "expires": -1}],
+        ])
+        closed = threading.Event()
+
+        @contextmanager
+        def login(profile, url, stop):
+            self.assertEqual(profile, self.path.parent / "browser_profiles" / "bilibili")
+            self.assertEqual(url, "https://www.bilibili.com/")
+            try:
+                yield LoginBrowser(cookies, Mock(), lambda: not stop.wait(.01))
+            finally:
+                closed.set()
+
+        path = "/api/auth/browser-login/B站"
+
+        def manage(action):
+            response = self.client.post(path, json={"action": action})
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(secret, response.text)
+            return response.json()
+
+        def wait_for(state, message=None):
+            for _ in range(100):
+                result = manage("status")
+                if result["state"] == state and (message is None or message in result["message"]):
+                    return
+                time.sleep(.01)
+            self.fail(f"Browser did not reach {state}: {result}")
+
+        with patch("tracker.vault.login_context", login), patch("tracker.adapters.verify_credentials",
+                return_value=AuthCheckResult(True, "cookie")) as verify:
+            self.assertEqual(manage("open")["state"], "opening")
+            wait_for("ready")
+            manage("sync")
+            wait_for("ready", "没有找到该平台的 Cookie")
+            self.assertFalse(closed.is_set())
+            manage("sync")
+            wait_for("saved")
+            self.assertTrue(closed.is_set())
+            verify.assert_called_once()
+
+        status = self.client.get("/api/auth/status")
+        self.assertNotIn(secret, status.text)
+        self.assertTrue(status.json()["platforms"]["B站"]["verified_ok"])

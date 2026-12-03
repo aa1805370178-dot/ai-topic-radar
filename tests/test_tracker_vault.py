@@ -1,6 +1,8 @@
 import json
 import os
+import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import contextmanager
@@ -65,12 +67,27 @@ class TrackerVaultTests(unittest.TestCase):
         self.assertEqual(status["source"], "chrome")
         self.assertEqual(self.vault.credentials("B站")["cookie"], "SESSDATA=session-private")
         self.assertNotIn("session-private", json.dumps(status))
-        with patch("browser_cookie3.edge", side_effect=RuntimeError("DPAPI secret message")):
-            with self.assertRaisesRegex(VaultError, "扫码登录") as raised:
-                self.vault.import_browser("B站", "edge")
-        self.assertNotIn("secret", str(raised.exception))
+        with patch("tracker.vault.os", wraps=os, name="vault_os") as vault_os:
+            vault_os.name = "nt"
+            with patch("browser_cookie3.edge", side_effect=RuntimeError("DPAPI secret message")):
+                with self.assertRaisesRegex(VaultError, "打开浏览器登录") as raised:
+                    self.vault.import_browser("B站", "edge")
+                self.assertNotIn("secret", str(raised.exception))
+            with patch.dict("sys.modules", {"browser_cookie3": None}):
+                with self.assertRaisesRegex(VaultError, "打开浏览器登录"):
+                    self.vault.import_browser("B站", "chrome")
 
-    def test_browser_login_uses_persistent_profile_and_syncs_cookie(self):
+    def wait_for_browser(self, manager, platform, state):
+        for _ in range(200):
+            result = manager.manage(platform, "status")
+            if result["state"] == state:
+                return result
+            if result["state"] == "error":
+                break
+            time.sleep(.01)
+        self.fail(f"Browser did not reach {state}: {result}")
+
+    def test_browser_login_falls_back_to_persistent_profile_and_syncs_cookie(self):
         page = Mock()
         page.is_closed.return_value = False
         page.wait_for_timeout.side_effect = lambda ms: time.sleep(.01)
@@ -87,23 +104,106 @@ class TrackerVaultTests(unittest.TestCase):
             self.assertFalse(headless)
             yield context
 
-        def wait_for(state):
-            for _ in range(100):
-                result = manager.manage("B站", "status")
-                if result["state"] == state:
-                    return result
-                time.sleep(.01)
-            self.fail(f"Browser did not reach {state}")
-
-        with patch("tracker.vault.browser_context", browser), patch("tracker.adapters.verify_credentials",
+        with patch("tracker.vault.windows_browser", return_value=None), patch("tracker.vault.browser_context", browser), \
+                patch("tracker.adapters.verify_credentials",
                 return_value=AuthCheckResult(True, "cookie")):
             manager.manage("B站", "open")
-            wait_for("ready")
+            self.wait_for_browser(manager, "B站", "ready")
             manager.manage("B站", "sync")
-            self.assertNotIn("browser-session-private", json.dumps(wait_for("saved")))
+            self.assertNotIn("browser-session-private", json.dumps(self.wait_for_browser(manager, "B站", "saved")))
+        page.goto.assert_called_once_with("https://www.bilibili.com/", timeout=12000, wait_until="domcontentloaded")
         self.assertEqual(self.vault.status("B站")["source"], "playwright")
         self.assertTrue(self.vault.status("B站")["verified_ok"])
         self.assertEqual(self.vault.credentials("B站")["cookie"], "SESSDATA=browser-session-private")
+
+    def test_windows_login_shows_browser_and_syncs_cdp_cookies(self):
+        manager = BrowserLogin(self.vault)
+        self.addCleanup(manager.close)
+        profile = self.vault.profiles / "weibo"
+        exe = Path("Chrome") / "chrome.exe"
+        process = Mock(pid=1234)
+        process.poll.return_value = None
+        context = Mock()
+        context.cookies.return_value = [
+            {"domain": ".weibo.com", "name": "SUB", "value": "session-private", "expires": -1},
+            {"domain": "m.weibo.cn", "name": "SCF", "value": "second-private", "expires": 9999999999},
+            {"domain": ".notweibo.com", "name": "other", "value": "ignored", "expires": -1},
+            {"domain": ".weibo.com", "name": "expired", "value": "ignored", "expires": 1},
+        ]
+        browser = Mock(contexts=[context])
+        cdp = browser.new_browser_cdp_session.return_value
+        window_checked = threading.Event()
+        window_visible = threading.Event()
+
+        def show(pid):
+            window_checked.set()
+            return window_visible.is_set()
+
+        def verify(*args):
+            cdp.send.assert_called_once_with("Browser.close")
+            process.wait.assert_called_once_with(timeout=3)
+            return AuthCheckResult(True, "cookie")
+
+        with (
+            patch("tracker.vault.windows_browser", return_value=exe),
+            patch("tracker.vault.subprocess.STARTUPINFO", SimpleNamespace, create=True),
+            patch("tracker.vault.subprocess.STARTF_USESHOWWINDOW", 1, create=True),
+            patch("tracker.vault.subprocess.Popen", return_value=process) as popen,
+            patch("tracker.vault.show_windows_browser", side_effect=show) as show_window,
+            patch("tracker.vault.cdp_port_listening", return_value=True) as port_listening,
+            patch("playwright.sync_api.sync_playwright") as playwright,
+            patch("tracker.adapters.verify_credentials", side_effect=verify),
+        ):
+            chromium = playwright.return_value.__enter__.return_value.chromium
+            chromium.connect_over_cdp.return_value = browser
+            manager.manage("微博", "open")
+            self.assertTrue(window_checked.wait(2))
+            self.assertEqual(manager.manage("微博", "status")["state"], "opening")
+            chromium.connect_over_cdp.assert_not_called()
+            window_visible.set()
+            self.wait_for_browser(manager, "微博", "ready")
+
+            args, kwargs = popen.call_args
+            command, = args
+            port = int(next(arg.split("=")[1] for arg in command if arg.startswith("--remote-debugging-port=")))
+            self.assertGreater(port, 0)
+            self.assertEqual(command[0], str(exe))
+            self.assertIn(f"--user-data-dir={profile.resolve()}", command)
+            self.assertIn("--remote-debugging-address=127.0.0.1", command)
+            self.assertIn("--no-first-run", command)
+            self.assertIn("--no-default-browser-check", command)
+            self.assertNotIn("--enable-automation", command)
+            self.assertFalse(any(arg.startswith("--headless") for arg in command))
+            self.assertEqual(command[-1], "https://weibo.com/")
+            self.assertEqual((kwargs["startupinfo"].dwFlags, kwargs["startupinfo"].wShowWindow), (1, 1))
+            show_window.assert_called_with(process.pid)
+            port_listening.assert_called_once_with(port)
+            chromium.connect_over_cdp.assert_not_called()
+            with self.assertRaisesRegex(VaultError, "正在使用配置"):
+                with manager.collecting("微博"):
+                    pass
+
+            manager.manage("微博", "sync")
+            self.wait_for_browser(manager, "微博", "saved")
+            chromium.connect_over_cdp.assert_called_once_with(f"http://127.0.0.1:{port}", timeout=1000)
+            manager.close()
+        self.assertEqual(self.vault.credentials("微博")["cookie"], "SUB=session-private; SCF=second-private")
+        self.assertTrue(self.vault.status("微博")["verified_ok"])
+        with patch("tracker.vault.browser_context") as launch:
+            with manager.collecting("微博"):
+                launch.assert_called_once_with(profile, headless=True)
+
+    def test_windows_browser_cleanup_kills_stalled_process_tree(self):
+        from tracker.vault import stop_windows_browser
+
+        process = Mock(pid=1234)
+        process.wait.side_effect = [subprocess.TimeoutExpired("chrome", 3), 0]
+        process.poll.return_value = 0
+        with patch("tracker.vault.subprocess.CREATE_NO_WINDOW", 0x08000000, create=True), \
+                patch("tracker.vault.subprocess.run") as run:
+            stop_windows_browser(process)
+        self.assertEqual(run.call_args.args[0], ["taskkill.exe", "/PID", "1234", "/T", "/F"])
+        process.kill.assert_not_called()
 
     def test_tikhub_verification_filters_provider_detail(self):
         self.vault.save("tikhub", {"token": "token-private"})

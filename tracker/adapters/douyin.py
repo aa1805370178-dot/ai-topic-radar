@@ -1,3 +1,4 @@
+import re
 from urllib.parse import quote
 
 from daily_sources import DOUYIN
@@ -5,6 +6,11 @@ from daily_sources import DOUYIN
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
                    first, metric_count, parse_work_url, source_ts, unique_works, valid_id, work_url)
 from ..analytics import matches
+
+
+CHALLENGE_TITLE = re.compile(r"<title\b[^>]*>[^<]*(?:验证码|安全验证|人机验证)[^<]*</title\s*>", re.I)
+CHALLENGE_WIDGET = (":is(#captcha_container, #captcha-verify-image, #secsdk-captcha-drag-wrapper, "
+                    ".captcha_verify_container, iframe[src*='captcha']):visible")
 
 
 class Douyin(PlatformAdapter):
@@ -70,6 +76,12 @@ class Douyin(PlatformAdapter):
             self.hot_videos[word] = unique_works(self.normalize(row, word) for row in doc["list"])
         return self.hot_videos[word]
 
+    @staticmethod
+    def _check_web_page(html, page):
+        if CHALLENGE_TITLE.search(html) or (
+                page is not None and page.locator(CHALLENGE_WIDGET).first.is_visible()):
+            raise Unavailable("抖音触发验证挑战，暂不可自动抓取", blocked=True)
+
     def discover(self, topic, channel):
         items = []
         if channel == "open_api":
@@ -83,10 +95,11 @@ class Douyin(PlatformAdapter):
                             body={"keyword": query, "cursor": 0, "sort_type": "0", "publish_time": "0",
                                   "content_type": "0", "filter_duration": "0", "search_id": "", "backtrace": ""})
                 else:
-                    data = self.page_data(self.home+"search/"+quote(query, safe=""), channel, "/search/item/")
+                    data = self.page_data(self.home+"search/"+quote(query, safe=""), channel, "/search/item/",
+                                          check_page=self._check_web_page)
                 items.extend(self.works_from(data, 10))
                 if channel != "tikhub" and not items:
-                    raise Unavailable("搜索页未提供作品数据，可能要求登录")
+                    raise Unavailable("搜索页未提供作品数据")
         return unique_works(items)
 
     def resample(self, work, channel):
@@ -101,7 +114,8 @@ class Douyin(PlatformAdapter):
         if channel == "tikhub":
             doc = self.tik("douyin/web/fetch_one_video", params={"aweme_id": key})
         else:
-            doc = self.page_data(work_url(self.platform, key), channel, "/aweme/detail/")
+            doc = self.page_data(work_url(self.platform, key), channel, "/aweme/detail/",
+                                 check_page=self._check_web_page)
         return self.select_work(doc, key)
 
     def board(self, now, channel):

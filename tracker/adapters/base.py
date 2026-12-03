@@ -226,10 +226,10 @@ class PlatformAdapter:
             page.goto(url, wait_until="domcontentloaded", timeout=10000)
         return pending.value
 
-    def page_data(self, url, channel, response_path=None):
+    def page_data(self, url, channel, response_path=None, *, check_page=None):
+        page = embedded = None
         if channel != "browser":
             text = self.http(url, raw=True, credential=channel)
-            embedded = None
         else:
             if self.browser_page is None:
                 try:
@@ -238,7 +238,6 @@ class PlatformAdapter:
                 except Exception:
                     raise Unavailable("浏览器配置不可用", blocked=True) from None
             page = self.browser_page
-            embedded = None
             if response_path:
                 try:
                     response = self.navigate_for_response(page, url, lambda r: response_path in urlsplit(r.url).path)
@@ -248,8 +247,10 @@ class PlatformAdapter:
             else:
                 page.goto(url, wait_until="domcontentloaded", timeout=10000)
             text = page.content()
-            if embedded is None:
-                embedded = page.evaluate("() => window.__INITIAL_STATE__ ?? window._ROUTER_DATA ?? null")
+        if check_page:
+            check_page(text, page)
+        if page is not None and embedded is None:
+            embedded = page.evaluate("() => window.__INITIAL_STATE__ ?? window._ROUTER_DATA ?? null")
         page_meta = PublicMetadata()
         page_meta.feed(text)
         return [embedded, *page_meta.page_data, *page_meta.jsonld]

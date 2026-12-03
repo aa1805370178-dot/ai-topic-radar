@@ -18,16 +18,17 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import PLATFORMS, ROOT, VERSION
 from .adapters import verify_credentials
 from .adapters.base import BoardEntry, MetricPoint, NormalizedWork, clean_text, parse_work_url, work_url
-from .analytics import aggregate_topic, curves, lifecycle_fields, list_works, topic_metrics, topic_summary
+from .analytics import aggregate_topic, curves, lifecycle_fields, list_works, topic_metrics, topic_summary, work_history
 from .analyzer import (MAX_TEMPLATE, AgentConfig, AgentConfigError, AnalysisBusy, Analyzer, build_agent_summary,
                        vault_redactor)
-from .clustering import (ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine, cluster_view, cluster_works,
-                         qwen_gpu_available)
+from .clustering import (ClusterSort, ClusteringBusy, ClusteringUnavailable, DriveType, ZeroCostTopicEngine,
+                         cluster_view, cluster_works, qwen_gpu_available)
 from .db import DEFAULT_DB, Database, maintenance_status, now_ts, topic_row
 from .scheduler import Scheduler
 from .vault import FIELDS, BrowserLogin, Vault, VaultError, redact_agent_fields
 
 Platform = Literal["B站", "微博", "抖音", "小红书"]
+ClusterPlatform = Platform | Literal[""]
 AuthPlatform = Literal["B站", "微博", "抖音", "小红书", "tikhub"]
 Status = Literal["active", "paused", "archived"]
 Period = Literal["24h", "7d", "30d", "all"]
@@ -513,22 +514,24 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         return {"topic_id": topic_id, "range": range, **lifecycle_fields(metrics)}
 
     @app.get("/api/topics/{topic_id}/clusters")
-    def topic_clusters(topic_id: int, range: Period = "24h", limit: Annotated[int, Query(ge=1, le=100)] = 20):
-        """大板块、细分子话题及整体话题的八项创作与生命周期指标。"""
+    def topic_clusters(topic_id: int, range: Period = "24h", limit: Annotated[int, Query(ge=1, le=100)] = 20,
+                       platform: ClusterPlatform = "", sort: ClusterSort = "resonance", drive_type: DriveType | None = None):
+        """共振总榜、分平台榜及驱动结构。分平台排序与筛选使用 platform_stats。"""
         topic = get_topic(topic_id)
         with db.connect() as conn:
-            return agent_output(cluster_view(conn, topic, range, limit))
+            return agent_output(cluster_view(conn, topic, range, limit, platform=platform, sort=sort,
+                                             drive_type=drive_type))
 
     @app.get("/api/topics/{topic_id}/clusters/{cluster_id}/works")
     def topic_cluster_works(topic_id: int, cluster_id: int, range: Period = "24h",
                             limit: Annotated[int, Query(ge=1, le=100)] = 20,
-                            offset: Annotated[int, Query(ge=0, le=2**53 - 1)] = 0):
+                            offset: Annotated[int, Query(ge=0, le=2**53 - 1)] = 0, platform: ClusterPlatform = ""):
         topic = get_topic(topic_id)
         if not 0 < cluster_id < 2**63:
             raise HTTPException(404, "子话题不存在")
         try:
             with db.connect() as conn:
-                return agent_output(cluster_works(conn, topic, cluster_id, range, limit, offset))
+                return agent_output(cluster_works(conn, topic, cluster_id, range, limit, offset, platform=platform))
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from None
 
@@ -580,16 +583,13 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
                     "bucket_ts": bucket_ts, "granularity": granularity}
 
     @app.get("/api/works/{platform}/{work_id}/history")
-    def history(platform: Platform, work_id: str):
-        with db.connect() as conn:
-            work = conn.execute("""SELECT platform,work_id,title,url,author,published FROM tracked_works
-                                    WHERE platform=? AND work_id=?""", (platform, work_id)).fetchone()
-            points = [dict(row) for row in conn.execute("""SELECT ts,views,likes,comments,shares,collects,danmaku,
-                        engagement,raw_source FROM work_metrics WHERE platform=? AND work_id=? ORDER BY ts""",
-                        (platform, work_id))]
-        if work is None and not points:
-            raise HTTPException(404, "作品不存在")
-        return {"work": dict(work) if work else {"platform": platform, "work_id": work_id}, "points": points}
+    def history(platform: Platform, work_id: str, range: Period | None = None):
+        try:
+            with db.connect() as conn:
+                result = work_history(conn, platform, work_id, range)
+            return agent_output(result) if range is not None else result
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
 
     @app.get("/api/auth/status")
     def auth():

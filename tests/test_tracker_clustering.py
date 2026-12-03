@@ -13,7 +13,7 @@ from tracker.adapters.base import MetricPoint, NormalizedWork
 from tracker.clustering import (CPU_MODEL, GPU_MODEL, LEXICAL_MODEL, QWEN_PREFIX, ZeroCostTopicEngine,
                                 align_centroids, clean_display_title, cluster_view, cohesive_groups, lexical_vectors,
                                 qwen_gpu_available, unit_vectors, zh_hashtag_tokenizer)
-from tracker.db import DAY, HOUR, Database, maintenance_status, now_ts
+from tracker.db import CLUSTER_RESONANCE_COLUMNS, DAY, HOUR, Database, maintenance_status, now_ts
 from tracker.mcp_server import create_mcp
 from tracker.server import create_app
 
@@ -234,9 +234,12 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("小说创作和人物写作", record["doc_text"])
             self.assertIn("#长篇小说", record["doc_text"])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM cluster_timeseries").fetchone()[0], 18)
-            saved = conn.execute("SELECT metrics_json FROM discovered_clusters WHERE cluster_id=?",
-                                 (novel["cluster_id"],)).fetchone()[0]
-            self.assertEqual(json.loads(saved), novel["metrics"])
+            saved = conn.execute("SELECT * FROM discovered_clusters WHERE cluster_id=?",
+                                 (novel["cluster_id"],)).fetchone()
+            self.assertEqual(json.loads(saved["metrics_json"]), novel["metrics"])
+            for key in CLUSTER_RESONANCE_COLUMNS.keys() - {"platform_breakdown_json"}:
+                self.assertEqual(saved[key], novel[key])
+            self.assertEqual(json.loads(saved["platform_breakdown_json"]), novel["platform_breakdown"])
         second = self.data.engine.run(topic_id, now=now + HOUR)
         self.assertEqual((second["embeddings_computed"], second["embeddings_cached"]), (0, 10))
         self.encode.assert_called_once()
@@ -254,6 +257,8 @@ class PipelineTests(unittest.TestCase):
         first = self.data.engine.run(topic["id"], now=now)
         with db.connect(write=True) as conn:
             conn.execute("ALTER TABLE discovered_clusters DROP COLUMN metrics_json")
+            for key in CLUSTER_RESONANCE_COLUMNS:
+                conn.execute(f"ALTER TABLE discovered_clusters DROP COLUMN {key}")
             clusters = conn.execute("SELECT * FROM discovered_clusters ORDER BY cluster_id").fetchall()
             observations = conn.execute("SELECT * FROM work_metrics ORDER BY platform,work_id,ts").fetchall()
         db.initialize()
@@ -263,11 +268,17 @@ class PipelineTests(unittest.TestCase):
             for raw, migrated in zip(clusters, rows, strict=True):
                 restored = dict(migrated)
                 self.assertEqual(restored.pop("metrics_json"), "{}")
+                self.assertEqual(restored["drive_type"], "quiet")
+                self.assertIsNone(restored["top1_work_share"])
+                for key in CLUSTER_RESONANCE_COLUMNS:
+                    del restored[key]
                 self.assertEqual(restored, dict(raw))
             self.assertEqual(conn.execute("SELECT * FROM work_metrics ORDER BY platform,work_id,ts").fetchall(), observations)
             current = cluster_view(conn, topic, "24h", 2, now)
             self.assertEqual([cluster["metrics"] for cluster in current["clusters"]],
                              [cluster["metrics"] for cluster in first["clusters"]])
+            self.assertEqual([cluster["resonance_heat_score"] for cluster in current["clusters"]],
+                             [cluster["resonance_heat_score"] for cluster in first["clusters"]])
 
     def test_sparse_window_falls_back_to_all_and_noise_is_persisted(self):
         self.enterContext(patch.object(ZeroCostTopicEngine, "_labels",

@@ -169,7 +169,7 @@ export function apply(ctx, rawConfig = {}) {
     })
   }
   for (const name of ['radar_traffic_summary', 'radar_agent_summary']) {
-    register(name, '读取话题与前五个子话题的八项动力学指标、生命周期依据、供给判定、波峰和中文摘要。',
+    register(name, '读取话题的八项动力学、分平台对比和四层简报，含群体共振前五及单作驱动警示。',
       { topic_id: topicId, period, top_works: { type: 'integer', minimum: 0, maximum: 50, default: 5 } }, [],
       (args, signal) => request('/api/agent/summary', { signal,
         query: { topic_id: args.topic_id, range: args.period ?? config.defaultRange, top_works: args.top_works ?? 5 } }))
@@ -182,10 +182,36 @@ export function apply(ctx, rawConfig = {}) {
       query: { range: args.period ?? config.defaultRange, granularity: args.granularity ?? 'hour',
         metric: args.metric ?? 'normalized_index', platforms: args.platforms?.join(',') } }))
 
-  register('radar_topic_clusters', '读取子话题与大板块。在 metrics 查看整体和各子话题的八项动力学指标、生命周期依据及供给判定。',
-    { topic_id: topicId, period, limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 } }, ['topic_id'],
+  const clusterLimit = { type: 'integer', minimum: 1, maximum: 100, default: 20 }
+  const clusterPlatform = { ...options(['', ...platforms]), default: '' }
+  const drillRange = { ...options(periods), default: '24h' }
+  register('radar_topic_clusters', '读取共振总榜、分平台榜及八项动力学。用 cluster_id 下钻。',
+    { topic_id: topicId, period, limit: clusterLimit, platform: clusterPlatform,
+      sort: { ...options(['resonance', 'total', 'cross_platform', 'spike', 'discussion']), default: 'resonance' },
+      drive_type: options(['group_resonance', 'single_hit', 'mixed', 'quiet']) }, ['topic_id'],
     (args, signal) => request(topicPath(args.topic_id) + '/clusters', { signal,
-      query: { range: args.period ?? config.defaultRange, limit: args.limit ?? 20 } }))
+      query: { range: args.period ?? config.defaultRange, limit: args.limit ?? 20,
+        platform: args.platform, sort: args.sort, drive_type: args.drive_type } }))
+
+  register('radar_cluster_works', '读取驱动结构与簇成员。share_of_cluster_delta 始终以全簇增量为分母。',
+    { topic_id: topicId, cluster_id: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+      range: drillRange, platform: clusterPlatform, limit: clusterLimit, offset: { ...ingestInteger, default: 0 } },
+    ['topic_id', 'cluster_id'], (args, signal) => {
+      if (!Number.isSafeInteger(args.cluster_id) || args.cluster_id < 1) throw new Error('Invalid cluster_id.')
+      return request(`${topicPath(args.topic_id)}/clusters/${args.cluster_id}/works`, { signal,
+        query: { range: args.range ?? '24h', platform: args.platform ?? '', limit: args.limit ?? 20,
+          offset: args.offset ?? 0 } })
+    })
+
+  register('radar_work_history', '读取单作品的累计采样、逐采样增量和小时增量。时间戳为 Unix 秒。',
+    { platform: options(platforms), work_id: { type: 'string', minLength: 1 }, range: drillRange },
+    ['platform', 'work_id'], (args, signal) => {
+      const id = args.work_id
+      if (!platforms.includes(args.platform) || typeof id !== 'string' || !id ||
+          id === '.' || id === '..' || id.includes('/') || id.includes('\\')) throw new Error('Invalid work address.')
+      return request(`/api/works/${encodeURIComponent(args.platform)}/${encodeURIComponent(id)}/history`,
+        { signal, query: { range: args.range ?? '24h' } })
+    })
 
   const topicFields = {
     name: { type: 'string', minLength: 1, maxLength: 120 },

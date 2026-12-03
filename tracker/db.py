@@ -611,10 +611,25 @@ def migrate_timeseries(conn):
     return upgrade
 
 
+CLUSTER_RESONANCE_COLUMNS = {
+    "total_delta_engagement": "REAL NOT NULL DEFAULT 0",
+    "drive_type": "TEXT NOT NULL DEFAULT 'quiet'",
+    "drive_label": "TEXT NOT NULL DEFAULT '存量讨论'",
+    "top1_work_share": "REAL",
+    "top3_work_share": "REAL",
+    "active_growing_works": "INTEGER NOT NULL DEFAULT 0",
+    "non_top1_delta_engagement": "REAL NOT NULL DEFAULT 0",
+    "distinct_platforms": "INTEGER NOT NULL DEFAULT 0",
+    "platform_breakdown_json": "TEXT NOT NULL DEFAULT '{}'",
+    "resonance_heat_score": "REAL NOT NULL DEFAULT 0",
+    "heat_verdict": "TEXT NOT NULL DEFAULT '存量讨论'",
+}
+
+
 def migrate_dynamics(conn):
     # Add creator metadata and cluster snapshots in the existing initialization transaction.
     for table, fields in (
-        ("discovered_clusters", {"metrics_json": "TEXT NOT NULL DEFAULT '{}'"}),
+        ("discovered_clusters", {"metrics_json": "TEXT NOT NULL DEFAULT '{}'", **CLUSTER_RESONANCE_COLUMNS}),
         ("work_semantic_metadata", {"author_id": "TEXT", "follower_count": "INTEGER"}),
     ):
         existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}

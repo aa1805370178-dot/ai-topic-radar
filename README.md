@@ -17,15 +17,16 @@ AI 热点雷达是面向 Agent 的长期流量分析工具，追踪 B站、微�
 - **定时采样**支持设置话题周期与发现频率，通过仪表盘调度、Windows 计划任务或 macOS / Linux cron 积累数据。
 - **深度分析**以本地采样为线索，调用可选的本机 Agent 核验一手来源，保存报告和历史记录。
 
-## 三阶段工作流
+## 四阶段工作流
 
-**① 多平台采集 → ② 本地零成本语义清洗聚类 + 8 项算法动力学指标 → ③ 通用 Agent 接入分析**
+**① 流量采集 → ② 语义清洗 → ③ 算法分析（群体共振 vs 单作驱动 + 8 项动力学 + 总榜/分平台）→ ④ 接入任意 Agent 四层下钻**
 
 1. **多平台采集**　把 B站、微博、抖音和小红书的观测写入本地 SQLite，也可接收外部采集工具提供的观测。
-2. **本地语义聚类与动力学**　有 CUDA 和 `sentence-transformers` 时自动优先使用 `Qwen/Qwen3-Embedding-0.6B`（GPU FP16）。无 CUDA 时自动使用 `BAAI/bge-small-zh-v1.5`（CPU），无需处理 GPU 提示。整体话题和子话题均提供新增作品速度、播放增速、流量加速度、新增作者、跨平台传播、小作者超额倍数、供给增长和生命周期。
-3. **通用 Agent 接入分析**　把已保存的聚类、八项指标、代表作和采样覆盖交给 Agent，核验一手来源并生成带证据的报告。可通过 MCP、CLI、REST 或仪表盘的「复制分析 Prompt」接入。
+2. **本地语义清洗**　有 CUDA 和 `sentence-transformers` 时自动优先使用 `Qwen/Qwen3-Embedding-0.6B`（GPU FP16）。无 CUDA 时自动使用 `BAAI/bge-small-zh-v1.5`（CPU）。
+3. **算法分析**　用作品增量集中度识别驱动结构，并按综合共振热度、原始互动增量、作者数或爆发增速查看总榜和分平台榜。整体话题和子话题均提供新增作品速度、播放增速、流量加速度、新增作者、跨平台传播、小作者超额倍数、供给增长和饱和指数，并附生命周期判定。
+4. **Agent 四层下钻**　依次读取整体与平台概况、子话题榜单、簇内作品占比、单作品小时增量，最后核验一手来源。可通过 MCP、CLI、REST 或仪表盘的「复制分析 Prompt」接入。
 
-采集和外部写入会为话题排队运行本地语义清洗。仪表盘的「自动清洗子话题与大板块」也可手动启动聚类，显示实际使用的模型，并支持按大板块筛选、展开代表作及单作品曲线。「优先使用 Qwen GPU」默认按本机可用性勾选，手动切换会应用于后续手动运行。
+采集和外部写入会为话题排队运行本地语义清洗。仪表盘的「自动清洗子话题与大板块」可手动启动聚类、切换总榜与平台榜、按驱动结构筛选，并展开作品查看全簇增量占比。「优先使用 Qwen GPU」默认按本机可用性勾选，手动切换会应用于后续手动运行。
 
 子话题用距离质心最近的作品标题和至多 4 个关键词呈现。系统将少于两位已知作者或平均质心相似度低于 0.62 的簇归入噪声，以同模型余弦相似度至少 0.80 的一对一匹配延续子话题 ID。EVoC 提供多层密度聚类，关键词使用 soft-c-TF-IDF。CPU 模式由 FastEmbed 编码，无需 PyTorch。已有 PyTorch 的环境可安装 Turftopic，由其提供 soft-c-TF-IDF 计算。
 
@@ -95,16 +96,34 @@ Windows 任务名为 `Lux-AI-Topic-Radar-Tracker`，在当前用户已登录时�
 
 在「自定义命令」中可以覆盖内置参数，也可以填写自定义 CLI。模板通过 UTF-8 stdin 接收提示词，通过 stdout 返回 Markdown。配置存放在本机 `data/agent_cli.json`，留空覆盖项即可恢复默认参数。没有可用 CLI 时，点击「复制分析 Prompt」，粘贴到常用的 Agent 或聊天工具即可继续核验。
 
-## ③ 通用 Agent 接入分析（Universal Agent Connection）
+## ④ 通用 Agent 接入与四层下钻
 
 Claude Code、OpenAI Codex、Antigravity、OpenClaw、DeepSeek Harness（DSH）、Gemini CLI、自定义 CLI 和其他 MCP 客户端可按自身支持的方式接入同一个雷达。网页 AI 可以直接使用仪表盘生成的分析 Prompt。
 
 | 接入方式 | 快速开始 |
 | --- | --- |
-| MCP（stdio） | 配置客户端运行 `python -m tracker.mcp_server`。先调用 `radar_agent_summary(topic_id=1, period="24h")` 读整体摘要，再调用 `radar_topic_clusters(topic_id=1, period="24h", limit=5)` 读细分子话题和指标。 |
-| CLI | 在项目目录运行 `python radar_cli.py agent-summary --topic-id 1 --range 24h` 和 `python radar_cli.py metrics --topic-id 1`。需要刷新聚类时运行 `python radar_cli.py cluster --topic-id 1`。输出为 JSON，Agent 可直接读取。 |
-| REST API | 启动仪表盘后，以 `http://127.0.0.1:8765` 为基址，读取 `GET /api/agent/summary?topic_id=1&range=24h`、`GET /api/topics/1/metrics` 和 `GET /api/topics/1/clusters?range=24h&limit=5`。将 `1` 换成目标话题 ID。 |
-| 本机 Agent / 网页 AI | 在「本机 Agent 深度分析」选择已登录的 CLI，点击「深度分析」。也可点击「复制分析 Prompt」，粘贴到网页 AI 或任意聊天工具。Prompt 已包含聚类、指标、代表作和核验要求。 |
+| MCP（stdio） | 配置客户端运行 `python -m tracker.mcp_server`。原生 DSH 插件提供同名工具。 |
+| CLI | 从项目目录运行下表的命令。需要刷新聚类时运行 `python radar_cli.py cluster --topic-id 1`。标准输出为 JSON。 |
+| REST API | 启动仪表盘后，以 `http://127.0.0.1:8765` 为基址调用下表的 GET 路径。 |
+| 本机 Agent / 网页 AI | 在「本机 Agent 深度分析」运行已登录的 CLI，或用「复制分析 Prompt」带走四层研判简报。 |
+
+**`radar_agent_summary` → `radar_topic_clusters` → `radar_cluster_works` → `radar_work_history`**
+
+| 层 | MCP / DSH | CLI（以 `python radar_cli.py` 开头） | REST |
+| --- | --- | --- | --- |
+| 1 · 全盘与分平台总览 | `radar_agent_summary(topic_id=1, period="24h")` | `agent-summary --topic-id 1 --range 24h` | `/api/agent/summary?topic_id=1&range=24h` |
+| 2 · 总榜与分平台榜 | `radar_topic_clusters(topic_id=1, period="24h", platform="微博", sort="resonance")` | `clusters --topic-id 1 --platform 微博 --sort resonance` | `/api/topics/1/clusters?range=24h&platform=微博&sort=resonance` |
+| 3 · 簇内作品占比 | `radar_cluster_works(topic_id=1, cluster_id=42, range="24h", platform="微博")` | `cluster-works --topic-id 1 --cluster-id 42 --platform 微博` | `/api/topics/1/clusters/42/works?range=24h&platform=微博` |
+| 4 · 作品小时增量 | `radar_work_history(platform="微博", work_id="作品ID", range="24h")` | `work-history --platform 微博 --work-id 作品ID --range 24h` | `/api/works/微博/作品ID/history?range=24h` |
+
+从上一步结果取得真实的 `cluster_id`、`platform` 和 `work_id`。先辨别群体共振与单作驱动，再对比同一窗口的总榜和各平台榜。下钻时用 `share_of_cluster_delta` 核对单作占全簇的增量比例，再用 `hourly_deltas` 对照单作何时启动、加速或降温。最后联网核验官方发布和平台原帖。
+
+### 榜单与窗口口径
+
+- 榜单支持 `24h`、`7d`、`30d`、`all`。`sort` 支持 `resonance`（默认）、`total`（原始互动增量）、`cross_platform`（至少两个平台有成员作品，按全簇共振热度排序）、`spike`、`discussion`（作者数、作品数依次降序）。`drive_type` 可选 `group_resonance`、`single_hit`、`mixed`、`quiet`。`limit` 默认 20，最多 100，簇内作品可用 `offset` 翻页。
+- `platform_summary` 始终返回总榜及已配置平台的共振榜首和簇数。指定 `platform` 时，一般排序及驱动筛选按该平台的 `platform_stats` 计算。各簇根字段为全簇数据，`top_works` 和簇内分页仅显示所选平台的作品。作品的 `share_of_cluster_delta` 始终使用全簇同窗口增量作分母，增量为零时返回 `null`。
+- 共振热度在 0–100 之间。计算对数化的长尾增量、总增量、作者数与增长作品数，再结合跨平台互动比例与近期加速。单作驱动的分数乘以 0.55–0.65。总互动增量单独保留。SQLite 聚类时保存近 24 小时快照，查询时按选定窗口对当前簇成员的小时增量重算。
+- 至少 3 件作品增长，且 Top1 低于 60%，或至少 3 件作品增长、成员覆盖两个平台且去掉 Top1 后仍有至少 100 互动增量，判为群体共振。满足跨平台规则且 Top1 达到 70% 的簇会额外标出集中度。其余有增量的簇按 Top1 达到 70% 或仅一件作品增长判为单作驱动，其余为头部带动。零增量归为存量讨论。
 
 `clusters` 返回的 `model_name` 是最近一次聚类实际使用的模型，`gpu_available` 表示当前主机是否具备 Qwen GPU 的运行条件。话题和子话题的 `metrics` 以 `window_end` 为终点，比较最近两个完整小时和此前六小时。缺少可比观测或基线时，相关值为 `null`。
 

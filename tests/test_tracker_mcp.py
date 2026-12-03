@@ -27,6 +27,7 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.initialize()).serverInfo.name, "ai-topic-radar")
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 self.assertEqual(set(tools), {"radar_agent_summary", "radar_traffic_summary", "radar_topic_curves", "radar_topic_clusters",
+                                              "radar_cluster_works", "radar_work_history",
                                              "radar_list_topics",
                                              "radar_manage_topic", "radar_pin_work", "radar_ingest_metrics", "radar_run_sample",
                                              "radar_schedule_status", "radar_auth_status"})

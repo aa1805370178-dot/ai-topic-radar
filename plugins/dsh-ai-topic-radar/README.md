@@ -44,12 +44,19 @@ DSH 可直接调用插件工具。Claude Code、OpenAI Codex、Antigravity、Ope
 
 | 通道 | 演示入口 |
 | --- | --- |
-| 原生 DSH / MCP | 调用 `radar_agent_summary(topic_id=1, period="24h")`，再用 `radar_topic_clusters(topic_id=1, period="24h", limit=5)` 展开子话题。独立 MCP 客户端以 stdio 运行 `python -m tracker.mcp_server`。 |
-| CLI | 在项目根目录执行 `python radar_cli.py agent-summary --topic-id 1` 和 `python radar_cli.py metrics --topic-id 1`。需要刷新时运行 `python radar_cli.py cluster --topic-id 1`，终端会显示实际模型。 |
-| REST | 仪表盘运行时，访问 `GET /api/agent/summary?topic_id=1&range=24h`、`GET /api/topics/1/metrics` 和 `GET /api/topics/1/clusters?range=24h&limit=5`。基址为 `http://127.0.0.1:8765`。 |
+| 原生 DSH / MCP | 调用下列同名工具。独立 MCP 客户端以 stdio 运行 `python -m tracker.mcp_server`。 |
+| CLI | 在项目根目录执行 `python radar_cli.py agent-summary --topic-id 1`、`clusters --topic-id 1`、`cluster-works --topic-id 1 --cluster-id 42`、`work-history --platform 微博 --work-id 作品ID`。后三条也以 `python radar_cli.py` 开头。 |
+| REST | 仪表盘运行时可直接访问同一 HTTP API，基址为 `http://127.0.0.1:8765`。完整路径见 [四层下钻](../../README.md#-通用-agent-接入与四层下钻)。 |
 | 网页 AI | 在仪表盘选话题，点击「复制分析 Prompt」并粘贴到网页 AI，即可沿用聚类、指标、代表作和核验要求。 |
 
-`radar_traffic_summary` 和 `radar_agent_summary` 返回话题和前五个子话题的生命周期、创作指标和中文摘要。`radar_topic_clusters` 在根对象和各 `clusters[]` 项的 `metrics` 中提供八项指标，并附大板块、内聚度及代表作。指标以 `metrics.window_end` 为窗口终点，对比最近两个完整小时和此前六小时。小作者倍数的口径见 `outperformance_basis`。缺少观测或基线的指标为 `null`。
+**`radar_agent_summary` → `radar_topic_clusters` → `radar_cluster_works` → `radar_work_history`**
+
+1. `radar_agent_summary(topic_id=1, period="24h")` 返回四层简报。使用共振热点和单作驱动警示区分群体扩散与单条爆款。`radar_traffic_summary` 提供相同摘要。
+2. `radar_topic_clusters(topic_id=1, period="24h", platform="微博", sort="resonance", limit=5)` 用于对照总榜与分平台。`platform=""` 选总榜。`sort` 支持 `resonance`、`total`、`cross_platform`、`spike`、`discussion`。`drive_type` 可选 `group_resonance`、`single_hit`、`mixed`、`quiet`。选定平台的指标见 `platform_stats`。
+3. `radar_cluster_works(topic_id=1, cluster_id=42, range="24h", platform="微博", limit=20, offset=0)` 返回簇元数据和作品。`share_of_cluster_delta` 以全簇增量为分母。
+4. `radar_work_history(platform="微博", work_id="作品ID", range="24h")` 返回累计采样和小时增量。用实际 `cluster_id` 和 `work_id` 替换示例，按同一窗口核对小时斜率，再联网核验一手信源。
+
+`metrics.window_end` 是八项指标的窗口终点，对比最近两个完整小时和此前六小时。缺少可比观测或基线时，指标为 `null`。
 
 其他工具包括 `radar_topic_curves`、`radar_manage_topic`、`radar_ingest_metrics`、`radar_run_sample`、`radar_schedule_status` 和 `radar_auth_status`。设置详情见 [Agent 接入指南](../../docs/AGENT_SETUP.md)。
 

@@ -4,13 +4,15 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
+from typing import get_args
 
 from tracker import PLATFORMS
-from tracker.analytics import RANGES, aggregate_topic, lifecycle_fields, topic_metrics
-from tracker.clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
+from tracker.analytics import RANGES, aggregate_topic, lifecycle_fields, topic_metrics, work_history
+from tracker.clustering import (ClusterSort, ClusteringBusy, ClusteringUnavailable, DriveType, ZeroCostTopicEngine,
+                                cluster_view, cluster_works)
 from tracker.db import DEFAULT_DB, Database, migrate_timeseries, topic_row
 from tracker.scheduler import Scheduler
-from tracker.vault import BrowserLogin, Vault, VaultError
+from tracker.vault import BrowserLogin, Vault, VaultError, redact_agent_fields
 
 
 def output(value):
@@ -18,29 +20,33 @@ def output(value):
 
 
 def print_cluster_table(result):
-    def number(value, suffix="", spec=".4g"):
-        return "—" if value is None else format(value, spec) + suffix
-
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
-    model = result["model_name"] or "暂无"
-    lines = ["子话题前 5 名（按 24 小时互动增量）",
-             "| 子话题 | 生命周期 | 新作品/小时 | 播放/小时（基线倍数） | 流量加速度（基线变化） | 新作者（基线倍数） | 跨平台 | 小作者超额 | 供给倍数（饱和指数） |",
-             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    for cluster in result["clusters"][:5]:
-        metrics = cluster["metrics"]
-        basis = {"views": "（播放）", "engagement": "（互动）", None: ""}[metrics["outperformance_basis"]]
-        cells = [cluster["display_title"].replace("|", "｜"), cluster["lifecycle_label"],
-                 number(metrics["new_works_velocity"]),
-                 f"{number(metrics['views_per_hour'])}（{number(metrics['views_growth_ratio'], '×')}）",
-                 f"{number(metrics['traffic_acceleration'], spec='+.4g')}（{number(metrics['acceleration_ratio'], spec='+.1%')}）",
-                 f"{metrics['new_authors_growth']}（{number(metrics['author_growth_rate'], '×')}）",
-                 f"{metrics['active_platforms_count']}/{metrics['enabled_platforms_count']}",
-                 f"{number(metrics['small_creator_outperformance'], '×')}{basis}",
-                 f"{number(metrics['supply_growth_rate'], '×')}（{number(metrics['supply_saturation_index'])}）"]
-        lines.append("| " + " | ".join(cells) + " |")
-    print(f"聚类模型：{model} · {result['cluster_count']} 个子话题", file=sys.stderr)
-    print("\n".join(lines) if result["clusters"] else "暂无子话题可展示。", file=sys.stderr)
+    rankings = result["rankings"]
+    lines = [f"聚类模型 {result['model_name'] or '暂无'} · {result['cluster_count']} 个子话题"
+             f" · 复用向量 {result['embeddings_cached']} · 新算向量 {result['embeddings_computed']}"]
+    sections = [
+        ("综合共振榜 Top 5", result["clusters"][:5]),
+        ("讨论体量榜 Top 5", rankings["discussion"]),
+        ("分平台 Top 1", [row["top_cluster"] | {"board": row["label"]} for row in result["platform_summary"]
+                         if row["platform"] and row["top_cluster"]]),
+        ("单作驱动警示 Top 3", rankings["single_hit"]),
+    ]
+    for heading, rows in sections:
+        lines.extend(["", heading])
+        for row in rows:
+            title = row["display_title"]
+            if "board" in row:
+                title = f"{row['board']} · {title}"
+            distribution = " / ".join(f"{name} {item['works']}" for name, item in row["platform_breakdown"].items())
+            share = "—" if row["top1_work_share"] is None else f"{row['top1_work_share']:.1%}"
+            lines.append(f"- #{row['cluster_id']} {title} · 共振热度 {row['resonance_heat_score']:g}"
+                         f" · {row['drive_label']} · Top1 {share} · {row['lifecycle_label']}"
+                         f" · {row['unique_authors']} 位作者 · {row['work_count']} 件作品 · {distribution}"
+                         f" · Δ互动 {row['delta_engagement']:,.2f}")
+        if not rows:
+            lines.append("暂无")
+    print("\n".join(lines), file=sys.stderr)
 
 
 def main():
@@ -63,6 +69,21 @@ def main():
     model.add_argument("--gpu", "--prefer-gpu-qwen", dest="prefer_gpu_qwen", action="store_true", default=None,
                        help="优先尝试 Qwen GPU，失败时提示并回退（默认自动探测）")
     model.add_argument("--cpu", dest="prefer_gpu_qwen", action="store_false", help="使用 CPU 编码")
+    clusters = commands.add_parser("clusters", help="查询共振总榜与分平台榜")
+    members = commands.add_parser("cluster-works", help="读取子话题作品与全簇增量占比")
+    history = commands.add_parser("work-history", help="读取作品采样、增量与小时斜率")
+    for command in (clusters, members, history):
+        command.add_argument("--range", choices=RANGES, default="24h")
+    for command in (clusters, members):
+        command.add_argument("--topic-id", required=True, type=int)
+        command.add_argument("--platform", choices=PLATFORMS, default="")
+        command.add_argument("--limit", type=int, default=20)
+    clusters.add_argument("--sort", choices=get_args(ClusterSort), default="resonance")
+    clusters.add_argument("--drive-type", choices=get_args(DriveType))
+    members.add_argument("--cluster-id", required=True, type=int)
+    members.add_argument("--offset", type=int, default=0)
+    history.add_argument("--platform", required=True, choices=PLATFORMS)
+    history.add_argument("--work-id", required=True)
     summary = commands.add_parser("agent-summary", help="读取话题、子话题与认证覆盖的 Agent 摘要")
     summary.add_argument("--topic-id", type=int)
     summary.add_argument("--range", choices=RANGES, default="24h")
@@ -118,6 +139,31 @@ def main():
             parser.exit(1, str(exc)+"\n")
         return 0
     migration = db.initialize()
+    if args.command in {"clusters", "cluster-works", "work-history"}:
+        from tracker.analyzer import vault_redactor
+
+        if args.command != "work-history":
+            topic = db.topic(args.topic_id)
+            if topic is None:
+                parser.error("话题不存在")
+            if not 1 <= args.limit <= 100:
+                parser.error("--limit 必须介于 1 和 100 之间")
+        try:
+            with db.connect() as conn:
+                if args.command == "work-history":
+                    result = work_history(conn, args.platform, args.work_id, args.range)
+                elif args.command == "clusters":
+                    result = cluster_view(conn, topic, args.range, args.limit, platform=args.platform,
+                                          sort=args.sort, drive_type=args.drive_type)
+                else:
+                    if not 0 < args.cluster_id < 2**63 or not 0 <= args.offset <= 2**53 - 1:
+                        parser.error("子话题 ID 或分页偏移无效")
+                    result = cluster_works(conn, topic, args.cluster_id, args.range, args.limit, args.offset,
+                                           platform=args.platform)
+        except LookupError as exc:
+            parser.exit(1, str(exc) + "\n")
+        output(redact_agent_fields(result, vault_redactor(vault)))
+        return 0
     if args.command == "agent-summary":
         from tracker.analyzer import build_agent_summary
 

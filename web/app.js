@@ -10,7 +10,7 @@ const state = {id: null, overview: null, range: "24h", visible: new Set(names), 
     selectedAnalysisId: null, analysisRequest: 0, analysisLoading: false,
     metrics: null, metricsRequest: 0, metricsError: false,
     clusters: null, clusterRequest: 0, clusterError: false, clusterGpuOverride: false,
-    macroGroup: null, clusterLimit: 20};
+    macroGroup: null, clusterLimit: 20, clusterBoard: "", clusterSort: "resonance", clusterDrive: ""};
 const number = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
 const fmt = (value) => value == null ? "—" : number.format(value);
 const dayFmt = new Intl.DateTimeFormat("zh-CN", {month: "numeric", day: "numeric", timeZone: "UTC"});
@@ -188,6 +188,7 @@ function selectTopic(id) {
     state.metricsError = false;
     state.macroGroup = null;
     state.clusterLimit = 20;
+    state.clusterBoard = "";
     renderClusters();
     state.bucket = null;
     state.revision++;
@@ -240,8 +241,13 @@ async function loadCurves() {
 
 async function loadClusters() {
     const request = ++state.clusterRequest;
+    const crossPlatform = state.clusterBoard === "cross_platform";
+    if (!crossPlatform && !selected()?.platforms.includes(state.clusterBoard)) state.clusterBoard = "";
+    const query = new URLSearchParams({range: state.range, limit: 100, platform: crossPlatform ? "" : state.clusterBoard,
+        sort: crossPlatform ? "cross_platform" : state.clusterSort});
+    if (state.clusterDrive) query.set("drive_type", state.clusterDrive);
     try {
-        const result = await api(`/api/topics/${state.id}/clusters?range=${state.range}&limit=100`);
+        const result = await api(`/api/topics/${state.id}/clusters?${query}`);
         if (request !== state.clusterRequest) return;
         state.clusters = result;
         state.clusterError = false;
@@ -271,6 +277,7 @@ async function loadMetrics() {
 
 const unitValue = (value, unit = "") => value == null ? "—" : fmt(value) + unit;
 const signedValue = (value) => value == null ? "—" : (value > 0 ? "+" : "") + fmt(value);
+const percentShare = (value) => value == null ? "—" : `${(value * 100).toFixed(1)}%`;
 
 function metricTiles(metrics, isTopic = false) {
     const grid = el("span", null, isTopic ? "diagnostic-grid" : "cluster-metrics");
@@ -322,41 +329,52 @@ function renderDiagnostics() {
 }
 
 function clusterCard(cluster) {
+    const scope = cluster.platform_stats ?? cluster;
     const card = el("details", null, "cluster-card");
     const heading = el("summary");
     heading.append(el("strong", cluster.display_title));
-    if (cluster.metrics) {
-        const lifecycle = el("span", cluster.lifecycle_label, "cluster-lifecycle");
-        lifecycle.title = cluster.metrics.lifecycle_reason;
-        heading.append(lifecycle);
+    const badges = el("span", null, "cluster-badges");
+    const heat = el("span", `共振热度 ${fmt(scope.resonance_heat_score)}`, "cluster-badge cluster-heat");
+    const driveShare = scope.top1_work_share >= .70 ? ` · Top1 ${percentShare(scope.top1_work_share)}` : "";
+    const drive = el("span", scope.drive_label + driveShare, `cluster-badge cluster-drive ${scope.drive_type}`);
+    heat.title = drive.title = scope.heat_verdict;
+    const lifecycle = el("span", scope.lifecycle_label, "cluster-lifecycle");
+    lifecycle.title = scope.metrics.lifecycle_reason;
+    badges.append(heat, drive, lifecycle);
+    const platforms = el("span", null, "cluster-platforms");
+    for (const [name, item] of Object.entries(cluster.platform_breakdown).sort((a, b) => b[1].works - a[1].works)) {
+        const chip = el("span", `${name} ${item.works}`, "cluster-badge");
+        chip.title = `${item.authors} 位作者 · 占簇互动增量 ${percentShare(item.share_delta)}`;
+        platforms.append(chip);
     }
     const keywords = el("span", null, "cluster-keywords");
     keywords.append(...cluster.keywords.map((word) => el("span", word)));
     const facts = el("span", null, "cluster-facts");
     facts.append(...[
-        `突增 ${fmt(cluster.spike_ratio)}×`, `内聚 ${fmt(cluster.cohesion_score)}`,
-        `${cluster.unique_authors} 位作者`, `${cluster.work_count} 件作品`, cluster.leading_platform,
+        `Δ互动 ${fmt(scope.delta_engagement)}`, `突增 ${fmt(scope.spike_ratio)}×`, `内聚 ${fmt(cluster.cohesion_score)}`,
+        `${scope.unique_authors} 位作者`, `${scope.work_count} 件作品`,
     ].filter(Boolean).map((fact) => el("span", fact)));
     const workList = el("div", null, "cluster-members");
-    heading.append(keywords, facts);
-    if (cluster.metrics) heading.append(metricTiles(cluster.metrics));
+    heading.append(badges, platforms, keywords, facts, metricTiles(scope.metrics));
     if (cluster.series.length > 1) heading.append(sparkline(cluster.series));
     card.append(heading, workList);
     const topicId = state.id;
     const range = state.range;
+    const platform = state.clusters.platform;
     let loaded = 0;
     function showWorks(items) {
         for (const work of items) {
             const row = el("div", null, "cluster-member");
             row.append(button(work.title || work.work_id, () => openWork(work).catch(report), "work-name"),
-                el("span", `${work.platform} · 互动 +${fmt(work.delta_engagement)} · 播放 +${fmt(work.delta_views)}`, "muted"));
+                el("span", `${work.platform} · Δ互动 ${fmt(work.delta_engagement)} · Δ播放 ${fmt(work.delta_views)}`, "muted"),
+                el("span", `占簇增量 ${percentShare(work.share_of_cluster_delta)}`, "cluster-badge cluster-work-share"));
             workList.append(row);
         }
     }
     const loadMore = button("查看更多作品", async () => {
         loadMore.disabled = true;
         try {
-            const query = new URLSearchParams({range, limit: 12, offset: loaded});
+            const query = new URLSearchParams({range, platform, limit: 12, offset: loaded});
             const data = await api(`/api/topics/${topicId}/clusters/${cluster.cluster_id}/works?${query}`);
             loadMore.remove();
             showWorks(data.items);
@@ -369,7 +387,7 @@ function clusterCard(cluster) {
         if (!card.open || loaded) return;
         showWorks(cluster.top_works);
         loaded = cluster.top_works.length;
-        if (loaded < cluster.work_count) workList.append(loadMore);
+        if (loaded < scope.work_count) workList.append(loadMore);
     });
     return card;
 }
@@ -392,13 +410,17 @@ function renderClusterStatus() {
 
 function renderClusters() {
     renderClusterStatus();
+    renderClusterBoards();
     const data = state.clusters;
     const tabs = $("#cluster-groups");
     const cards = $("#cluster-cards");
     tabs.replaceChildren();
     cards.replaceChildren();
     tabs.hidden = !data?.macro_groups.length;
-    if (!data?.clusters.length) return;
+    if (!data?.clusters.length) {
+        if (data?.engine) cards.append(el("p", "当前榜单没有符合条件的子话题。", "muted"));
+        return;
+    }
     for (const group of [{macro_group: null, macro_label: "全部"}, ...data.macro_groups]) {
         const label = group.cluster_count ? `${group.macro_label} · ${group.cluster_count}` : group.macro_label;
         const tab = button(label, () => {
@@ -419,6 +441,44 @@ function renderClusters() {
             cards.querySelectorAll("summary")[state.clusterLimit - 20]?.focus();
         }, "button subtle small"));
     }
+}
+
+async function selectClusterBoard(board, fromHighlight = false) {
+    state.clusterBoard = board;
+    if (fromHighlight) {
+        state.clusterSort = "resonance";
+        state.clusterDrive = "";
+    }
+    state.macroGroup = null;
+    state.clusterLimit = 20;
+    await loadClusters();
+    if (state.clusterBoard === board) $("#cluster-boards button[aria-pressed='true']")?.focus();
+}
+
+function renderClusterBoards() {
+    const boards = $("#cluster-boards");
+    const highlights = $("#cluster-highlights");
+    const configured = selected()?.platforms ?? [];
+    const options = [["", "总榜"], ["cross_platform", "跨平台共振"], ...configured.map((name) => [name, name])];
+    boards.replaceChildren(...options.map(([key, label]) => {
+        const tab = button(label, () => selectClusterBoard(key), "button subtle small");
+        tab.setAttribute("aria-pressed", String(state.clusterBoard === key));
+        return tab;
+    }));
+    const sort = $("#cluster-sort");
+    sort.options[1].textContent = `${state.range === "all" ? "全部历史" : state.range} 总互动增量`;
+    sort.disabled = state.clusterBoard === "cross_platform";
+    sort.value = sort.disabled ? "resonance" : state.clusterSort;
+    $("#cluster-drive").value = state.clusterDrive;
+    const summaries = state.clusters?.platform_summary ?? [];
+    highlights.hidden = !summaries.some((item) => item.top_cluster);
+    highlights.replaceChildren(...summaries.map(({platform, label, top_cluster: top}) => {
+        const highlight = button("", () => selectClusterBoard(platform, true), "cluster-highlight");
+        highlight.append(el("span", `${label}共振 Top1`, "muted"),
+            el("strong", top?.title ?? "暂无子话题"));
+        if (top) highlight.append(el("span", `共振热度 ${fmt(top.resonance_heat_score)} · ${top.drive_label}`, "muted"));
+        return highlight;
+    }));
 }
 
 async function runClustering() {
@@ -1238,6 +1298,16 @@ $("#analysis-run").onclick = startAnalysis;
 $("#analysis-copy-prompt").onclick = () => copyAnalysisPrompt().catch(report);
 $("#cluster-gpu").onchange = () => { state.clusterGpuOverride = true; };
 $("#cluster-run").onclick = () => runClustering().catch(report);
+$("#cluster-sort").onchange = (event) => {
+    state.clusterSort = event.target.value;
+    state.clusterLimit = 20;
+    loadClusters().catch(report);
+};
+$("#cluster-drive").onchange = (event) => {
+    state.clusterDrive = event.target.value;
+    state.clusterLimit = 20;
+    loadClusters().catch(report);
+};
 $("#pin-form").onsubmit = async (event) => {
     event.preventDefault();
     const input = $("#pin-url");

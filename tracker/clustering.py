@@ -1,4 +1,4 @@
-"""Local semantic clustering and the persisted traffic view for Stage 2."""
+"""Local semantic clustering and windowed traffic analysis for stages 2 and 3."""
 import hashlib
 import json
 import logging
@@ -8,15 +8,20 @@ import uuid
 from collections import Counter, defaultdict
 from functools import lru_cache
 from importlib.util import find_spec
+from math import expm1, fsum, log1p
+from typing import Literal
 
 from .adapters.base import valid_id, work_url
 from .analytics import bucket_at, empty_bucket, lifecycle_fields, normalized_index, range_start, work_buckets
 from .creator_metrics import TopicDynamics, author_key
-from .db import HOUR, now_ts, safe_url
+from .db import CLUSTER_RESONANCE_COLUMNS, HOUR, now_ts, safe_url
 
 CPU_MODEL = "BAAI/bge-small-zh-v1.5"
 GPU_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 LEXICAL_MODEL = "hashed-tf-v1"
+ClusterSort = Literal["resonance", "total", "cross_platform", "spike", "discussion"]
+DriveType = Literal["group_resonance", "single_hit", "mixed", "quiet"]
+DRIVE_LABELS = {"group_resonance": "群体共振", "single_hit": "单作驱动", "mixed": "头部带动", "quiet": "存量讨论"}
 QWEN_PREFIX = "Instruct: 根据讨论的具体新闻事件或创作母题进行聚类，忽略情绪化感叹词\nQuery: "
 INSTALL_GUIDANCE = "安装 CPU 语义依赖：python -m pip install -r requirements-cluster.txt"
 HASHTAG = re.compile(r"[#＃]([\w-]+)(?:\[话题\])?(?:[#＃](?![#＃]))?")
@@ -414,19 +419,26 @@ class ZeroCostTopicEngine:
         with self.db.connect() as conn:
             upper = bucket_at(now, HOUR) + HOUR
             histories = {(work["platform"], work["work_id"]): (work, totals, growth)
-                         for work, totals, growth in work_buckets(conn, topic, topic["platforms"], HOUR, lower, upper)
+                         for work, totals, growth in work_buckets(conn, topic, topic["platforms"], HOUR,
+                             min(lower, range_start("24h", HOUR, now)), upper, observed_through=now,
+                             include_creators=True)
                          if (work["platform"], work["work_id"]) in available}
             dynamics = TopicDynamics(conn, topic, now)
         for group in groups:
             group["keys"] = [keys[i] for i in group["indices"]]
-            group["series"], group["spike"], group["platform"] = traffic_rollup(histories, group["keys"], now)
             group["metrics"] = dynamics.metrics(group["keys"])
+            stats, (_, _, group["series"]) = cluster_activity(histories, dict.fromkeys(group["keys"], 0),
+                                                               range_start("24h", HOUR, now), now, dynamics,
+                                                               group["metrics"])
+            group.update(spike_ratio=stats["spike_ratio"], leading_platform=stats["leading_platform"])
+            stats["platform_breakdown_json"] = json.dumps(stats["platform_breakdown"], ensure_ascii=False)
+            group["resonance"] = tuple(stats[key] for key in CLUSTER_RESONANCE_COLUMNS)
         with self.db.connect(write=True) as conn:
             self._renew(conn, token)
             self._save(conn, topic["id"], groups, keys, histories, model_name, engine, lower, window_hours,
                        " ".join(guidance), now)
         with self.db.connect() as conn:
-            result = cluster_view(conn, topic, "24h", 100, now, dynamics=dynamics,
+            result = cluster_view(conn, topic, "24h", 100, now, dynamics=dynamics, include_rankings=True,
                                   snapshots={group["id"]: group["metrics"] for group in groups})
         return result | {"embeddings_computed": computed, "embeddings_cached": cached}
 
@@ -438,27 +450,31 @@ class ZeroCostTopicEngine:
         conn.execute("DELETE FROM cluster_members WHERE topic_id=?", (topic_id,))
         memberships = dict.fromkeys(keys, (-1, 0.0))
         macros = defaultdict(list)
+        resonance_columns = ",".join(CLUSTER_RESONANCE_COLUMNS)
+        resonance_assignments = ",".join(f"{key}=?" for key in CLUSTER_RESONANCE_COLUMNS)
+        resonance_slots = ",".join("?" for _ in CLUSTER_RESONANCE_COLUMNS)
         for i, group in enumerate(groups):
             vector = group["centroid"]
             values = (json.dumps(group["keywords"], ensure_ascii=False), group["title"], vector.astype("<f4").tobytes(),
                       len(vector), group["cohesion_score"], group["work_count"], group["unique_authors"],
-                      group["spike"], group["platform"], now, json.dumps(group["metrics"], ensure_ascii=False))
+                      group["spike_ratio"], group["leading_platform"], now, json.dumps(group["metrics"], ensure_ascii=False),
+                      *group["resonance"])
             cluster_id = matches.get(i)
             if cluster_id is not None:
-                conn.execute("""UPDATE discovered_clusters SET keywords_json=?,display_title=?,centroid=?,dim=?,
+                conn.execute(f"""UPDATE discovered_clusters SET keywords_json=?,display_title=?,centroid=?,dim=?,
                     cohesion_score=?,work_count=?,unique_authors=?,spike_ratio=?,leading_platform=?,last_active=?,metrics_json=?,
-                    status='active' WHERE cluster_id=?""", (*values, cluster_id))
+                    {resonance_assignments},status='active' WHERE cluster_id=?""", (*values, cluster_id))
             else:
-                cluster_id = conn.execute("""INSERT INTO discovered_clusters
+                cluster_id = conn.execute(f"""INSERT INTO discovered_clusters
                     (keywords_json,display_title,centroid,dim,cohesion_score,work_count,unique_authors,spike_ratio,
-                     leading_platform,last_active,metrics_json,topic_id,model_name,first_seen)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (*values, topic_id, model_name, now)).lastrowid
+                     leading_platform,last_active,metrics_json,{resonance_columns},topic_id,model_name,first_seen)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,{resonance_slots},?,?,?)""", (*values, topic_id, model_name, now)).lastrowid
             group["id"] = cluster_id
             macros[group["macro"]].append(group)
             memberships.update((key, (cluster_id, float(sim))) for key, sim in zip(group["keys"], group["similarities"]))
             conn.execute("DELETE FROM cluster_timeseries WHERE cluster_id=? AND bucket_ts>=?", (cluster_id, lower))
             conn.executemany("""INSERT OR REPLACE INTO cluster_timeseries VALUES (?,?,?,?,?,?,?)""",
-                             ((cluster_id, *point) for point in group["series"]))
+                             ((cluster_id, *point) for point in group["series"] if point[0] >= lower))
         conn.executemany("INSERT INTO cluster_members VALUES (?,?,?,?,?,?)",
                          ((topic_id, *key, *assignment, now) for key, assignment in memberships.items()))
         used_macros = set()
@@ -480,26 +496,28 @@ class ZeroCostTopicEngine:
             conn.execute("DELETE FROM macro_timeseries WHERE topic_id=? AND macro_group=? AND bucket_ts>=?",
                          (topic_id, macro_id, lower))
             conn.executemany("INSERT OR REPLACE INTO macro_timeseries VALUES (?,?,?,?,?,?,?,?)",
-                             ((topic_id, macro_id, *point) for point in series))
+                             ((topic_id, macro_id, *point) for point in series if point[0] >= lower))
         conn.execute("INSERT OR REPLACE INTO topic_cluster_state VALUES (?,?,?,?,?,?,?)",
                      (topic_id, now, engine, model_name, lower, window_hours, guidance))
 
 
-def traffic_series(rows, limit=72):
+def traffic_series(series, lower, limit=72):
+    rows = [row for row in series if row[0] >= lower]
     if len(rows) > limit:
         # Keep the local peak of each time slice, including both ends of the curve.
         interior, sections = len(rows) - 2, limit - 2
         rows = [rows[0], *(max(rows[1 + i * interior // sections:1 + (i + 1) * interior // sections],
-                               key=lambda row: row["normalized_index"]) for i in range(sections)), rows[-1]]
-    return [{"ts": row["bucket_ts"], "value": round(row["normalized_index"], 3),
-             "delta_engagement": round(row["delta_engagement"], 2), "delta_views": round(row["delta_views"], 2),
-             "delta_comments": round(row["delta_comments"], 2), "active_authors": row["active_authors"]} for row in rows]
+                               key=lambda row: row[4]) for i in range(sections)), rows[-1]]
+    return [{"ts": ts, "value": round(value, 3), "delta_engagement": round(delta, 2),
+             "delta_views": round(views, 2), "delta_comments": round(comments, 2), "active_authors": authors}
+            for ts, delta, views, comments, value, authors in rows]
 
 
 def member_activity(conn, topic, lower, now, members):
     upper = bucket_at(now, HOUR) + HOUR
     return {(work["platform"], work["work_id"]): (work, totals, growth)
-            for work, totals, growth in work_buckets(conn, topic, topic["platforms"], HOUR, lower, upper)
+            for work, totals, growth in work_buckets(conn, topic, topic["platforms"], HOUR,
+                min(lower, range_start("24h", HOUR, now)), upper, observed_through=now, include_creators=True)
             if (work["platform"], work["work_id"]) in members}
 
 
@@ -509,7 +527,7 @@ def ranked_works(histories, members, lower):
         if key not in histories:
             continue
         work, _, growth = histories[key]
-        deltas = {f"delta_{metric}": round(sum(row.get(metric, 0) for ts, row in growth.items() if ts >= lower), 2)
+        deltas = {f"delta_{metric}": fsum(row.get(metric, 0) for ts, row in growth.items() if ts >= lower)
                   for metric in ("engagement", "views", "comments")}
         url = safe_url(work["url"])
         if (not url or "*" in url) and valid_id(*key):
@@ -520,104 +538,222 @@ def ranked_works(histories, members, lower):
                                           row["platform"], row["work_id"]))
 
 
-def cluster_works(conn, topic, cluster_id, period, limit, offset, now=None):
+def drive_stats(works, authors, growing_authors, breakdown, spike, lifecycle_stage):
+    deltas = sorted((work["delta_engagement"] for work in works), reverse=True)
+    total = fsum(deltas)
+    top1 = deltas[0] / total if total > 0 else None
+    top3 = fsum(deltas[:3]) / total if total > 0 else None
+    growing = sum(value > 0 for value in deltas)
+    crowd = max(0.0, total - max(deltas, default=0.0))
+    platforms = len(breakdown)
+    spread = 1 - max(row["share_delta"] for row in breakdown.values()) if total > 0 and platforms >= 2 else 0.0
+    kind = "quiet"
+    if total > 0:
+        if growing >= 3 and (top1 < .60 or (platforms >= 2 and crowd >= 100)):
+            kind = "group_resonance"
+        elif top1 >= .70 or growing == 1:
+            kind = "single_hit"
+        else:
+            kind = "mixed"
+    label = DRIVE_LABELS[kind]
+    heat, verdict = 0.0, label
+    if total > 0:
+        # Logarithmic inputs with smooth saturation. Crowd growth carries four times the weight of raw growth.
+        momentum = max(log1p(max(0.0, spike - 1.2)), log1p(1.0) if lifecycle_stage == "exploding" else 0.0)
+        strength = (.105 * log1p(crowd) + .026 * log1p(total) + .045 * log1p(authors)
+                    + .04 * log1p(growing) + .70 * spread + .08 * momentum)
+        heat = -100 * expm1(-strength)
+        if kind == "single_hit":
+            heat *= .55 + .10 * (1 - top1) / .30
+            verdict = f"单作驱动（Top1 占 {top1:.1%}），勿误判为全网趋势"
+        elif kind == "group_resonance":
+            growing_platforms = sum(row["share_delta"] > 0 for row in breakdown.values())
+            verdict = f"{growing_platforms} 平台群体共振 · {growing_authors} 位作者齐涨"
+            if top1 >= .70:
+                verdict += f" · 主要增量集中在单作（Top1 占 {top1:.1%}）"
+        else:
+            verdict = f"头部带动（Top1 占 {top1:.1%}） · {growing} 件作品增长"
+    return {"total_delta_engagement": total, "delta_engagement": total, "drive_type": kind, "drive_label": label,
+            "top1_work_share": top1, "top3_work_share": top3, "active_growing_works": growing,
+            "non_top1_delta_engagement": crowd, "distinct_platforms": platforms, "platform_breakdown": breakdown,
+            "non_leading_platform_share": spread, "resonance_heat_score": round(heat, 2), "heat_verdict": verdict}
+
+
+def activity_scope(histories, works, breakdown, now, dynamics, metrics=None):
+    keys = [(work["platform"], work["work_id"]) for work in works]
+    authors = Counter(author for key in keys if (author := author_key(histories[key][0])))
+    growing_authors = {author for work, key in zip(works, keys) if work["delta_engagement"] > 0
+                       and (author := author_key(histories[key][0]))}
+    series, spike, leading = traffic_rollup(histories, keys, now)
+    metrics = dynamics.metrics(keys) if metrics is None else metrics
+    stats = drive_stats(works, len(authors), len(growing_authors), breakdown, spike, metrics["lifecycle_stage"])
+    return stats | lifecycle_fields(metrics) | {
+        "work_count": len(keys), "unique_authors": len(authors), "spike_ratio": spike, "leading_platform": leading,
+        "top_author_share": round(max(authors.values(), default=0) / len(keys), 4) if keys else 0,
+        "delta_views": fsum(work["delta_views"] for work in works),
+        "delta_comments": fsum(work["delta_comments"] for work in works),
+    }, series
+
+
+def cluster_activity(histories, members, lower, now, dynamics, metrics=None):
+    works = ranked_works(histories, members, lower)
+    by_platform = defaultdict(list)
+    for work in works:
+        by_platform[work["platform"]].append(work)
+    total = fsum(work["delta_engagement"] for work in works)
+    breakdown = {}
+    for platform, items in by_platform.items():
+        delta = fsum(work["delta_engagement"] for work in items)
+        authors = {author for work in items if (author := author_key(histories[platform, work["work_id"]][0]))}
+        breakdown[platform] = {
+            "works": len(items), "authors": len(authors), "delta_engagement": delta,
+            "delta_views": fsum(work["delta_views"] for work in items),
+            "share_works": len(items) / len(works), "share_delta": delta / total if total > 0 else 0.0,
+        }
+        for work in items:
+            work["share_of_cluster_delta"] = work["delta_engagement"] / total if total > 0 else None
+    stats, series = activity_scope(histories, works, breakdown, now, dynamics, metrics)
+    return stats, (works, by_platform, series)
+
+
+def cluster_works(conn, topic, cluster_id, period="24h", limit=20, offset=0, now=None, *, platform=""):
     now = now_ts() if now is None else now
     lower = range_start(period, HOUR, now)
+    cluster = conn.execute("""SELECT display_title FROM discovered_clusters
+        WHERE topic_id=? AND cluster_id=? AND status='active'""", (topic["id"], cluster_id)).fetchone()
+    if cluster is None:
+        raise LookupError("子话题不存在或已退出当前聚类")
     members = {(row["platform"], row["work_id"]): row["similarity"] for row in conn.execute("""
         SELECT platform,work_id,similarity FROM cluster_members WHERE topic_id=? AND cluster_id=?""",
         (topic["id"], cluster_id))}
-    if not members:
-        raise LookupError("子话题不存在或已退出当前聚类")
     histories = member_activity(conn, topic, lower, now, members)
-    return {"cluster_id": cluster_id, "total": len(members),
-            "items": ranked_works(histories, members, lower)[offset:offset+limit]}
+    dynamics = TopicDynamics(conn, topic, now)
+    stats, (works, by_platform, _) = cluster_activity(histories, members, lower, now, dynamics)
+    selected = by_platform.get(platform, []) if platform else works
+    return stats | {"topic_id": topic["id"], "cluster_id": cluster_id, "display_title": cluster["display_title"],
+                    "range": period, "platform": platform, "total": len(selected), "offset": offset,
+                    "items": selected[offset:offset + limit]}
 
 
-def cluster_view(conn, topic, period, limit, now=None, *, include_series=True, dynamics=None,
-                 snapshots=None, prioritize_lifecycle=False):
+def rank_clusters(clusters, sort):
+    fields = {
+        "resonance": ("resonance_heat_score", "delta_engagement", "work_count"),
+        "cross_platform": ("resonance_heat_score", "delta_engagement", "work_count"),
+        "total": ("delta_engagement", "work_count"),
+        "spike": ("spike_ratio", "delta_engagement", "work_count"),
+        "discussion": ("unique_authors", "work_count", "delta_engagement"),
+    }[sort]
+    return sorted(clusters, key=lambda row: (*(-row[key] for key in fields), row["cluster_id"]))
+
+
+def ranking_entry(row):
+    keys = ("display_title", "cluster_id", "resonance_heat_score", "drive_label", "drive_type", "work_count",
+            "unique_authors", "delta_engagement", "delta_views", "spike_ratio", "lifecycle_label", "top1_work_share",
+            "platform_breakdown", "heat_verdict")
+    return {key: row[key] for key in keys} | {"title": row["display_title"]}
+
+
+def cluster_view(conn, topic, period="24h", limit=20, now=None, *, platform="", sort="resonance", drive_type=None,
+                 include_series=True, dynamics=None, snapshots=None, include_rankings=False):
     now = now_ts() if now is None else now
-    lower, upper = range_start(period, HOUR, now), bucket_at(now, HOUR)
+    lower = range_start(period, HOUR, now)
     topic_id = topic["id"]
     state = conn.execute("SELECT * FROM topic_cluster_state WHERE topic_id=?", (topic_id,)).fetchone()
-    clusters, macros = [], {}
-    if dynamics is None:
-        dynamics = TopicDynamics(conn, topic, now)
-    result = {"topic_id": topic_id, "range": period, "engine": None, "model_name": None,
-              "gpu_available": qwen_gpu_available(),
-              "noise_count": 0, "total_works": 0, "noise_ratio": 0.0, "cluster_count": 0,
-              "macro_groups": [], "clusters": clusters, **lifecycle_fields(dynamics.metrics())}
-    if state is None:
-        return result
-    result.update({key: state[key] for key in ("engine", "model_name", "clustered_at", "window_start",
-                                                "window_hours", "guidance")})
+    dynamics = TopicDynamics(conn, topic, now) if dynamics is None else dynamics
+    platforms = dict.fromkeys(("", *topic["platforms"]))
+    boards = {name: [] for name in platforms}
+    result = {"topic_id": topic_id, "range": period, "platform": platform, "sort": sort, "drive_type": drive_type,
+              "engine": None, "model_name": None, "gpu_available": qwen_gpu_available(),
+              "noise_count": 0, "total_works": 0, "noise_ratio": 0.0, **lifecycle_fields(dynamics.metrics())}
     members = defaultdict(dict)
-    for row in conn.execute("SELECT * FROM cluster_members WHERE topic_id=?", (topic_id,)):
-        members[row["cluster_id"]][row["platform"], row["work_id"]] = row["similarity"]
-    total, noise = sum(map(len, members.values())), len(members.pop(-1, {}))
-    result.update(total_works=total, noise_count=noise, noise_ratio=round(noise / total, 4) if total else 0.0)
-    rows = list(conn.execute("""SELECT cluster_id,display_title,keywords_json,macro_group,macro_label,
-        cohesion_score,work_count,unique_authors,spike_ratio,leading_platform,first_seen,last_active
-        FROM discovered_clusters WHERE topic_id=? AND status='active'""", (topic_id,)))
-    if not rows:
-        return result
-    histories = member_activity(conn, topic, min(lower, max(0, upper - 24 * HOUR)), now,
-                                {key for group in members.values() for key in group})
-    totals = {row["cluster_id"]: row["total"] for row in conn.execute("""
-        SELECT s.cluster_id,SUM(s.delta_engagement) AS total FROM cluster_timeseries s
-        JOIN discovered_clusters c USING(cluster_id) WHERE c.topic_id=? AND c.status='active'
-        AND s.bucket_ts BETWEEN ? AND ? GROUP BY s.cluster_id""", (topic_id, lower, upper))}
-    if prioritize_lifecycle:
-        snapshots = {row["cluster_id"]: dynamics.metrics(members[row["cluster_id"]]) for row in rows}
-
-    def rank(row):
-        cluster_id = row["cluster_id"]
-        traffic = (totals.get(cluster_id, 0), row["work_count"], -cluster_id)
-        if not prioritize_lifecycle:
-            return traffic
-        metrics = snapshots[cluster_id]
-        dividend = metrics["small_creator_outperformance"]
-        saturation = metrics["supply_saturation_index"]
-        stage = metrics["lifecycle_stage"]
-        opportunity = stage in {"exploding", "emerging"} and dividend is not None and dividend > 1.5
-        return (opportunity and saturation is not None and saturation < .5, opportunity,
-                {"exploding": 2, "emerging": 1}.get(stage, 0), *traffic)
-
-    rows.sort(key=rank, reverse=True)
-    for i, raw in enumerate(rows):
+    rows = []
+    if state is not None:
+        result.update({key: state[key] for key in ("engine", "model_name", "clustered_at", "window_start",
+                                                   "window_hours", "guidance")})
+        for row in conn.execute("SELECT * FROM cluster_members WHERE topic_id=?", (topic_id,)):
+            if not platform or row["platform"] == platform:
+                result["total_works"] += 1
+                result["noise_count"] += row["cluster_id"] == -1
+            if row["cluster_id"] != -1:
+                members[row["cluster_id"]][row["platform"], row["work_id"]] = row["similarity"]
+        if result["total_works"]:
+            result["noise_ratio"] = round(result["noise_count"] / result["total_works"], 4)
+        rows = list(conn.execute("""SELECT cluster_id,display_title,keywords_json,macro_group,macro_label,
+            cohesion_score,first_seen,last_active
+            FROM discovered_clusters WHERE topic_id=? AND status='active'""", (topic_id,)))
+    histories = member_activity(conn, topic, lower, now, {key for group in members.values() for key in group}) if rows else {}
+    details = {}
+    for raw in rows:
         row = dict(raw)
         cluster_id = row["cluster_id"]
-        group = members[cluster_id]
+        row.update(keywords=json.loads(row.pop("keywords_json")), cohesion_score=round(row["cohesion_score"], 4))
+        stats, (works, by_platform, series) = cluster_activity(histories, members[cluster_id], lower, now, dynamics,
+                                                              (snapshots or {}).get(cluster_id))
+        boards[""].append(row | stats)
+        details[cluster_id, ""] = works, series
+        for name, items in by_platform.items():
+            if stats["distinct_platforms"] == 1:
+                scoped, scoped_series = stats, series
+            else:
+                breakdown = {name: stats["platform_breakdown"][name] | {
+                    "share_works": 1.0, "share_delta": float(any(work["delta_engagement"] > 0 for work in items))}}
+                scoped, scoped_series = activity_scope(histories, items, breakdown, now, dynamics)
+            boards[name].append(row | scoped)
+            details[cluster_id, name] = items, scoped_series
+
+    ranked = {name: rank_clusters(board, "resonance") for name, board in boards.items()}
+    result["platform_summary"] = [{
+        "platform": name, "label": name or "总榜", "cluster_count": len(board),
+        "resonance_count": sum(row["drive_type"] == "group_resonance" for row in board),
+        "single_hit_count": sum(row["drive_type"] == "single_hit" for row in board),
+        "top_cluster": ranking_entry(board[0]) if board else None,
+    } for name, board in ranked.items()]
+    if include_rankings:
+        result["rankings"] = {
+            "group_resonance": [ranking_entry(row) for row in ranked[""] if row["drive_type"] == "group_resonance"][:5],
+            "single_hit": [ranking_entry(row) for row in rank_clusters(boards[""], "total")
+                           if row["drive_type"] == "single_hit"][:3],
+            "discussion": [ranking_entry(row) for row in rank_clusters(boards[""], "discussion")[:5]],
+            "platforms": {name: [ranking_entry(row) for row in board[:3]] for name, board in ranked.items()
+                          if name and board},
+        }
+
+    overall = {row["cluster_id"]: row for row in boards[""]}
+    selected = boards.get(platform, [])
+    if sort == "cross_platform":
+        # Use full-cluster scores when asking how a selected platform overlaps with cross-platform topics.
+        selected = [overall[row["cluster_id"]] for row in selected
+                    if overall[row["cluster_id"]]["distinct_platforms"] >= 2
+                    and (not drive_type or row["drive_type"] == drive_type)]
+    elif drive_type:
+        selected = [row for row in selected if row["drive_type"] == drive_type]
+    selected = rank_clusters(selected, sort)
+    scoped_by_id = {row["cluster_id"]: row for row in boards.get(platform, [])}
+    clusters, macros = [], {}
+    for i, row in enumerate(selected):
+        cluster_id = row["cluster_id"]
+        works, series = details[cluster_id, platform]
         macro = macros.setdefault(row["macro_group"], {"macro_group": row["macro_group"], "macro_label": row["macro_label"],
-                                                       "cluster_count": 0, "keys": set()})
+                                                       "cluster_count": 0, "keys": []})
         macro["cluster_count"] += 1
-        macro["keys"].update(group)
-        if i >= limit:
-            continue
-        authors = Counter(author for key in group if key in histories and (author := author_key(histories[key][0])))
-        cluster_metrics = snapshots[cluster_id] if snapshots is not None else dynamics.metrics(group)
-        row.update(lifecycle_fields(cluster_metrics),
-                   keywords=json.loads(row.pop("keywords_json")), cohesion_score=round(row["cohesion_score"], 4),
-                   delta_engagement=round(totals.get(cluster_id, 0), 2),
-                   top_author_share=round(max(authors.values(), default=0) / len(group), 4) if group else 0,
-                   top_works=ranked_works(histories, group, lower)[:3])
-        if include_series:
-            row["series"] = traffic_series(list(conn.execute("""SELECT * FROM cluster_timeseries WHERE cluster_id=?
-                AND bucket_ts BETWEEN ? AND ? ORDER BY bucket_ts""", (cluster_id, lower, upper))))
-        clusters.append(row)
+        macro["keys"].extend((work["platform"], work["work_id"]) for work in works)
+        if i < limit:
+            cluster = overall[cluster_id] | {"top_works": works[:3]}
+            if platform:
+                cluster["platform_stats"] = scoped_by_id[cluster_id]
+            if include_series:
+                cluster["series"] = traffic_series(series, lower)
+            clusters.append(cluster)
     for macro in macros.values():
         keys = macro.pop("keys")
-        _, spike, leading = traffic_rollup(histories, keys & histories.keys(), now)
-        authors = Counter(author for key in keys & histories.keys() if (author := author_key(histories[key][0])))
-        rows_series = list(conn.execute("""SELECT * FROM macro_timeseries WHERE topic_id=? AND macro_group=?
-            AND bucket_ts BETWEEN ? AND ? ORDER BY bucket_ts""", (topic_id, macro["macro_group"], lower, upper)))
+        series, spike, leading = traffic_rollup(histories, keys, now)
+        authors = Counter(author for key in keys if (author := author_key(histories[key][0])))
         macro.update(work_count=len(keys), unique_authors=len(authors),
                      top_author_share=round(max(authors.values(), default=0) / len(keys), 4) if keys else 0,
-                     leading_platform=leading, spike_ratio=spike,
-                     delta_engagement=round(sum(row["delta_engagement"] for row in rows_series), 2),
-                     delta_views=round(sum(row["delta_views"] for row in rows_series), 2),
-                     delta_comments=round(sum(row["delta_comments"] for row in rows_series), 2))
+                     leading_platform=leading, spike_ratio=spike)
+        for index, metric in enumerate(("delta_engagement", "delta_views", "delta_comments"), 1):
+            macro[metric] = round(fsum(point[index] for point in series if point[0] >= lower), 2)
         if include_series:
-            macro["series"] = traffic_series(rows_series)
-    result.update(cluster_count=len(rows), macro_groups=sorted(macros.values(),
-                  key=lambda row: (-row["delta_engagement"], -row["work_count"], row["macro_group"])))
-    return result
+            macro["series"] = traffic_series(series, lower)
+    return result | {"cluster_count": len(selected), "clusters": clusters, "macro_groups": sorted(macros.values(),
+                     key=lambda row: (-row["delta_engagement"], -row["work_count"], row["macro_group"]))}

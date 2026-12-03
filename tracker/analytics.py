@@ -235,6 +235,40 @@ def range_start(period, width, now):
     return bucket_at(max(0, now-RANGES[period]), width) if RANGES[period] else 0
 
 
+def work_history(conn, platform, work_id, period=None, now=None):
+    work = conn.execute("""SELECT platform,work_id,title,url,author,published FROM tracked_works
+        WHERE platform=? AND work_id=?""", (platform, work_id)).fetchone()
+    if work is None:
+        if conn.execute("SELECT 1 FROM work_metrics WHERE platform=? AND work_id=? LIMIT 1",
+                        (platform, work_id)).fetchone() is None:
+            raise LookupError("作品不存在")
+        metadata = {"platform": platform, "work_id": work_id}
+    else:
+        metadata = dict(work)
+    if period is None:
+        points = conn.execute("""SELECT ts,views,likes,comments,shares,collects,danmaku,engagement,raw_source
+            FROM work_metrics WHERE platform=? AND work_id=? ORDER BY ts""", (platform, work_id))
+        return {"work": metadata, "points": list(map(dict, points))}
+
+    now = now_ts() if now is None else now
+    lower = range_start(period, HOUR, now)
+    max_gap = max(MAX_GAP, conn.execute("""SELECT COALESCE(MAX(t.interval_minutes),0) * 120
+        FROM topics t JOIN topic_works tw ON tw.topic_id=t.id WHERE tw.platform=? AND tw.work_id=?""",
+        (platform, work_id)).fetchone()[0])
+    points = list(map(dict, conn.execute("""SELECT ts,views,likes,comments,shares,collects,danmaku,engagement
+        FROM work_metrics WHERE platform=? AND work_id=? AND ts BETWEEN ? AND ? ORDER BY ts""",
+        (platform, work_id, max(0, lower - max_gap), now))))
+    raw_deltas = bucket_deltas(points, 1, lower, now + 1, max_gap, include_zero=True)
+    hourly_deltas = bucket_deltas(points, HOUR, lower, now + 1, max_gap, include_zero=True)
+    if "url" in metadata:
+        metadata["url"] = safe_url(metadata["url"])
+    return {"work": metadata, "range": period, "bucket_seconds": HOUR,
+            "points": [point | {"deltas": dict(raw_deltas.get(point["ts"], {}))}
+                       for point in points if point["ts"] >= lower],
+            "hourly_deltas": [{"ts": ts, **{f"delta_{key}": value for key, value in values.items()}}
+                              for ts, values in sorted(hourly_deltas.items())]}
+
+
 def detect_peaks(series):
     peaks = []
     for platform, points in series.items():
@@ -359,6 +393,70 @@ def topic_summary(conn, topic, now):
 
 PHASE_LABELS = {"rising": "上升", "peaking": "高峰", "plateau": "平稳", "cooling": "降温", "quiet": "冷清"}
 AGENT_DELTAS = ("engagement", "comments", "views", "likes")
+AGENT_DRILL_DOWN = (
+    ("radar_agent_summary", "先辨别「群体共振」和「单作驱动」。单条爆款的增量即使领先，也只能证明该作品走红。"),
+    ("radar_topic_clusters", "用同一时间窗口对比总榜、跨平台榜和分平台榜，检查作品分布、作者数和平台增量占比。"),
+    ("radar_cluster_works", "使用 topic_id 和 cluster_id 下钻作品，核对 share_of_cluster_delta、互动与播放；按需筛选平台和翻页。"),
+    ("radar_work_history", "使用 platform 和 work_id 查看单作品的小时增量与累计斜率，核对何时启动、加速或降温。"),
+    (None, "最后联网核验官方发布、原帖及带时区的传播时间，标明采样和认证缺口。"),
+)
+
+
+def decision_brief(clusters, comparison):
+    rankings = clusters["rankings"]
+    metrics = clusters["metrics"]
+    saturation = metrics["supply_saturation_index"]
+    if saturation is None:
+        supply = "可比基线不足"
+    elif metrics["lifecycle_stage"] == "saturated":
+        supply = "供给提速，单作品流量跟不上"
+    else:
+        supply = "单作品流量增长跟上供给" if saturation <= 0 else "供给增长快于单作品流量"
+    return {
+        "layer_1_overview": lifecycle_fields(metrics) | {"supply_status": supply,
+            "platform_comparison": comparison, "platform_summary": clusters["platform_summary"]},
+        "layer_2_rankings": {"group_resonance_top": rankings["group_resonance"],
+                             "single_hit_alerts": rankings["single_hit"]},
+        "layer_3_platform_highlights": {name: rows for name, rows in rankings["platforms"].items()
+            if (comparison[name]["normalized_index"] or 0) > 0
+            or any(row["delta_engagement"] > 0 or row["delta_views"] > 0 for row in rows)},
+        "layer_4_drill_down": [{"tool": tool, "instruction": instruction} for tool, instruction in AGENT_DRILL_DOWN],
+    }
+
+
+def decision_brief_markdown(brief):
+    overview = brief["layer_1_overview"]
+    lines = ["### Layer 1 · 全盘与分平台总览", f"- 算法动力学 · {creator_metrics_line(overview['metrics'])}",
+             f"- 生命周期依据 · {overview['lifecycle_reason']} · 供需状态 {overview['supply_status']}"]
+    observed = [f"{name} {row['normalized_index']:g}" for name, row in overview["platform_comparison"].items()
+                if row["normalized_index"] is not None]
+    lines.append("- 平台平均热度 " + (" / ".join(observed) if observed else "所选窗口暂无采样"))
+
+    def cluster_line(row):
+        platforms = " / ".join(f"{name} {item['works']}" for name, item in row["platform_breakdown"].items())
+        concentration = (f" · Top1 占 {row['top1_work_share']:.1%}，主要增量集中在单作"
+                         if (row["top1_work_share"] or 0) >= .70 and row["drive_type"] == "group_resonance" else "")
+        return (f"「{markdown_text(row['display_title'])}」 · cluster_id `{row['cluster_id']}`"
+                f" · {row['drive_label']} · 共振热度 {row['resonance_heat_score']:g}"
+                f" · {platforms} · {row['unique_authors']} 位作者 · 爆发增速 {row['spike_ratio']:g}×"
+                f" · {row['lifecycle_label']}{concentration}")
+
+    rankings = brief["layer_2_rankings"]
+    lines.extend(["", "### Layer 2 · 综合共振热点与单作驱动提醒", "#### 综合共振热点 Top 5", ""])
+    lines.extend([f"- {cluster_line(row)}" for row in rankings["group_resonance_top"]] or ["暂无符合规则的群体共振。"])
+    lines.extend(["", "#### 单作驱动提醒 Top 3", ""])
+    lines.extend([f"- {cluster_line(row)} · Top1 占 {row['top1_work_share']:.1%} · 勿误判为全网趋势"
+                  for row in rankings["single_hit_alerts"]] or ["所选窗口暂无单作驱动。"])
+    lines.extend(["", "### Layer 3 · 分平台热点速览", ""])
+    for platform, rows in brief["layer_3_platform_highlights"].items():
+        lines.extend([f"**{platform}**", "", *(f"- {cluster_line(row)}" for row in rows), ""])
+    if not brief["layer_3_platform_highlights"]:
+        lines.append("暂无分平台子话题。")
+    lines.extend(["", "### Layer 4 · Agent 分析方法论与下钻指南", ""])
+    for index, step in enumerate(brief["layer_4_drill_down"], 1):
+        tool = f"`{step['tool']}` · " if step["tool"] else ""
+        lines.append(f"{index}. {tool}{step['instruction']}")
+    return "\n".join(lines)
 
 
 def trend_phase(values, latest_bucket, width):
@@ -439,8 +537,10 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
     if include_clusters:
         from .clustering import cluster_view
 
-        clusters = cluster_view(conn, topic, period, 5, now, include_series=False, prioritize_lifecycle=True)
-        semantic = lifecycle_fields(clusters["metrics"]) | {"semantic_clusters": clusters}
+        clusters = cluster_view(conn, topic, period, 5, now, include_series=False, include_rankings=True)
+        brief = decision_brief(clusters, comparison)
+        del clusters["rankings"]
+        semantic = lifecycle_fields(clusters["metrics"]) | {"semantic_clusters": clusters, "decision_brief": brief}
     return {"topic_id": topic["id"], "name": topic["name"], "status": topic["status"],
             "trend_phase": trend_phase(combined, last, width),
             "leading_platform": max(index_sums, key=index_sums.get) if any(index_sums.values()) else None,
@@ -462,14 +562,10 @@ def agent_digest(period, topics, warnings):
     for topic in topics:
         lines.append(f"\n## {markdown_text(topic['name'])}")
         lines.append(f"- 阶段：{PHASE_LABELS[topic['trend_phase']]} · 领先平台：{topic['leading_platform'] or '暂无'}")
-        lines.append(f"- 算法动力学 · {creator_metrics_line(topic['metrics'])}")
-        lines.append(f"- 生命周期依据 · {topic['lifecycle_reason']}")
         if topic["peak_timestamp"] is not None:
             stamp = datetime.fromtimestamp(topic["peak_timestamp"], timezone.utc).strftime("%m-%d %H:%M UTC")
             lines.append(f"- 波峰：{stamp} · {topic['peak_platform']} · 指数 {topic['peak_index']:g}")
-        observed = [f"{platform} {row['normalized_index']:g}" for platform, row in topic["platform_comparison"].items()
-                    if row["normalized_index"] is not None]
-        lines.append("- 平台平均热度：" + (" / ".join(observed) if observed else "所选窗口暂无采样"))
+        lines.extend(["", decision_brief_markdown(topic["decision_brief"])])
         semantic = topic.get("semantic_clusters", {})
         if semantic.get("engine"):
             lines.append("\n### 大板块与细分子话题")
@@ -477,21 +573,8 @@ def agent_digest(period, topics, warnings):
             for macro in semantic["macro_groups"][:5]:
                 lines.append(f"- 大板块「{markdown_text(macro['macro_label'])}」"
                              f" · {macro['cluster_count']} 个子话题 · {macro['work_count']} 件作品")
-            for cluster in semantic["clusters"]:
-                keywords = "、".join(map(markdown_text, cluster["keywords"])) or "暂无"
-                representatives = []
-                for work in cluster["top_works"]:
-                    title = markdown_text(work["title"] or work["work_id"])
-                    url = quote(work["url"], safe=":/%")
-                    representatives.append(f"[{title}]({url})" if url else title)
-                lines.append(f"- 「{markdown_text(cluster['display_title'])}」 · {creator_metrics_line(cluster['metrics'])}"
-                             f" · {keywords}"
-                             f" · 内聚度 {cluster['cohesion_score']:.2f} · 跨 {cluster['unique_authors']} 位作者"
-                             f" · spike_ratio {cluster['spike_ratio']:g}"
-                             + (" · 代表作 " + "、".join(representatives) if representatives else ""))
-                lines.append(f"  - 生命周期依据 · {cluster['lifecycle_reason']}")
-            if topic["top_works"]:
-                lines.append("\n### 贡献作品")
+        if topic["top_works"]:
+            lines.append("\n### 贡献作品")
         for work in topic["top_works"]:
             title = markdown_text(work["title"] or work["work_id"])
             if work["url"]:

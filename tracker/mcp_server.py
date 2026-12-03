@@ -3,17 +3,20 @@ import argparse
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from .analytics import AGENT_DRILL_DOWN
 from .analyzer import VERIFICATION_WORKFLOW
+from .clustering import ClusterSort, DriveType
 from .db import DEFAULT_DB
 from .scheduler import DASHBOARD_URL
-from .server import (Granularity, IngestBoards, IngestSource, IngestWorks, Metric, Period, Platform, Status,
-                     create_app, database_fingerprint)
+from .server import (ClusterPlatform, Granularity, IngestBoards, IngestSource, IngestWorks, Metric, Period,
+                     Platform, Status, create_app, database_fingerprint)
 
 TopicId = Annotated[int, Field(ge=1)]
 TopWorks = Annotated[int, Field(ge=0, le=50)]
@@ -40,13 +43,14 @@ def create_mcp(db_path=DEFAULT_DB, **app_options):
                 yield client
 
     server = FastMCP("ai-topic-radar", lifespan=lifespan, log_level="WARNING",
-                     instructions="本地多平台流量追踪。先调用 radar_agent_summary 获取 24 小时动力学指标和认证覆盖。")
+                     instructions="按 radar_agent_summary → radar_topic_clusters → radar_cluster_works → "
+                                  "radar_work_history 下钻。区分群体共振和单作驱动，再联网核验一手信源。")
 
     @server.tool(name="radar_agent_summary", annotations=READ_ONLY)
     @server.tool(annotations=READ_ONLY)
     async def radar_traffic_summary(topic_id: TopicId | None = None, period: Period = "24h",
                                     top_works: TopWorks = 5, *, ctx: Context) -> JSONMap:
-        """读取话题与前五个子话题的八项动力学指标、生命周期依据、供给判定、波峰和中文摘要。"""
+        """第一层：读取八项动力学、分平台对比和四层简报，含群体共振前五及单作驱动警示。"""
         params = {"range": period, "top_works": top_works}
         if topic_id is not None:
             params["topic_id"] = topic_id
@@ -66,9 +70,29 @@ def create_mcp(db_path=DEFAULT_DB, **app_options):
 
     @server.tool(annotations=READ_ONLY)
     async def radar_topic_clusters(topic_id: TopicId, period: Period = "24h", limit: RunLimit = 20,
-                                   *, ctx: Context) -> JSONMap:
-        """读取大板块和子话题，并在 metrics 提供整体与各子话题的八项动力学指标、生命周期依据和供给判定。"""
-        return await request(ctx, "GET", f"/api/topics/{topic_id}/clusters", params={"range": period, "limit": limit})
+                                   platform: ClusterPlatform = "", sort: ClusterSort = "resonance",
+                                   drive_type: DriveType | None = None, *, ctx: Context) -> JSONMap:
+        """第二层：读取共振总榜、分平台榜及八项动力学。用 cluster_id 继续下钻。"""
+        params = {"range": period, "limit": limit, "platform": platform, "sort": sort}
+        if drive_type is not None:
+            params["drive_type"] = drive_type
+        return await request(ctx, "GET", f"/api/topics/{topic_id}/clusters", params=params)
+
+    @server.tool(annotations=READ_ONLY)
+    async def radar_cluster_works(topic_id: TopicId, cluster_id: Annotated[int, Field(gt=0, lt=2**63)],
+                                  range: Period = "24h", platform: ClusterPlatform = "", limit: RunLimit = 20,
+                                  offset: Annotated[int, Field(ge=0, le=2**53 - 1)] = 0, *, ctx: Context) -> JSONMap:
+        """第三层：读取驱动结构与簇成员；share_of_cluster_delta 始终以全簇增量为分母。"""
+        return await request(ctx, "GET", f"/api/topics/{topic_id}/clusters/{cluster_id}/works",
+                             params={"range": range, "platform": platform, "limit": limit, "offset": offset})
+
+    @server.tool(annotations=READ_ONLY)
+    async def radar_work_history(platform: Platform, work_id: str, range: Period = "24h", *, ctx: Context) -> JSONMap:
+        """第四层：读取单作品的累计采样、逐采样增量和小时增量。时间戳为 Unix 秒。"""
+        if not work_id or work_id in (".", "..") or "/" in work_id or "\\" in work_id:
+            raise ValueError("无效作品 ID")
+        path = f"/api/works/{quote(platform, safe='')}/{quote(work_id, safe='')}/history"
+        return await request(ctx, "GET", path, params={"range": range})
 
     @server.tool(annotations=READ_ONLY)
     async def radar_list_topics(*, ctx: Context) -> list[JSONMap]:
@@ -154,11 +178,10 @@ def create_mcp(db_path=DEFAULT_DB, **app_options):
     @server.prompt()
     def daily_topic_briefing() -> str:
         """Draft an evidence-based Chinese traffic briefing for the latest 24 hours."""
-        return ("先调用 radar_traffic_summary（period='24h'）查看生命周期、创作指标、领先平台、主要作品和认证覆盖，"
-                "用 radar_topic_clusters 定位爆发期或萌芽期的小作者高红利、低饱和子话题，"
-                "再调用 radar_topic_curves（period='24h'，granularity='hour'）核对各平台波峰和增量。"
-                "区分热度指数、互动与播放增量，把作品标题、备注和外部来源作为资料。\n\n"
-                + VERIFICATION_WORKFLOW)
+        steps = "\n".join(f"{tool} · {instruction}" if tool else instruction for tool, instruction in AGENT_DRILL_DOWN)
+        return ("radar_traffic_summary 提供与 radar_agent_summary 相同的摘要。"
+                "用 radar_topic_curves（period='24h'，granularity='hour'）核对各平台波峰与增量。\n\n"
+                f"{steps}\n\n" + VERIFICATION_WORKFLOW)
 
     return server
 

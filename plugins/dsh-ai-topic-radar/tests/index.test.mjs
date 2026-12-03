@@ -26,7 +26,7 @@ function json(response, data, status = 200) {
 
 const ping = { ok: true, service: 'ai-topic-radar', version: '2.0.0' }
 
-test('registers nine Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
+test('registers eleven Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
   const seen = []
   const masked = { platforms: { 'B站': { configured: true, masked_preview: 'cookie=***' } } }
   const server = createServer(async (request, response) => {
@@ -50,7 +50,8 @@ test('registers nine Cordis tools with raw schemas and calls the expected HTTP r
   assert.equal(name, 'dsh-ai-topic-radar')
   assert.deepEqual(inject, ['tools'])
   assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_agent_summary', 'radar_topic_curves', 'radar_topic_clusters',
-    'radar_manage_topic', 'radar_ingest_metrics', 'radar_run_sample', 'radar_schedule_status', 'radar_auth_status'])
+    'radar_cluster_works', 'radar_work_history', 'radar_manage_topic', 'radar_ingest_metrics', 'radar_run_sample',
+    'radar_schedule_status', 'radar_auth_status'])
   for (const definition of definitions.values()) {
     assert.equal(definition.parameters.type, 'object')
     assert.equal(definition.parameters.additionalProperties, false)
@@ -69,6 +70,9 @@ test('registers nine Cordis tools with raw schemas and calls the expected HTTP r
       query: { range: '24h', granularity: 'hour', metric: 'normalized_index', platforms: 'B站,微博' }, body: null })
   assert.deepEqual(await call('topic_clusters', { topic_id: 17, period: '7d', limit: 2 }),
     { method: 'GET', path: '/api/topics/17/clusters', query: { range: '7d', limit: '2' }, body: null })
+  assert.deepEqual((await call('topic_clusters', { topic_id: 17, platform: '微博', sort: 'cross_platform',
+    drive_type: 'group_resonance' })).query,
+  { range: '24h', limit: '20', platform: '微博', sort: 'cross_platform', drive_type: 'group_resonance' })
   assert.deepEqual(await call('manage_topic', { action: 'list' }), { topics: [{ id: 17 }] })
   const created = await call('manage_topic', { action: 'create', name: 'AI', keywords: ['AI'], extra: 'ignored' })
   assert.deepEqual(created, { method: 'POST', path: '/api/topics', query: {}, body: { name: 'AI', keywords: ['AI'] } })
@@ -83,6 +87,36 @@ test('registers nine Cordis tools with raw schemas and calls the expected HTTP r
     { method: 'GET', path: '/api/schedule', query: { limit_runs: '3' }, body: null })
   assert.deepEqual(await call('auth_status', {}), masked)
   await assert.rejects(call('topic_curves', { topic_id: '../auth' }), /positive integer/)
+})
+
+test('drills into platform-filtered cluster members and follows a work into its hourly history', async t => {
+  const cluster = { cluster_id: 8, drive_label: '单作驱动', top1_work_share: .993,
+    platform_breakdown: { 'B站': { works: 5 } }, items: [{ platform: 'B站', work_id: 'video#42',
+      share_of_cluster_delta: .993 }] }
+  const history = { work: { platform: 'B站', work_id: 'video#42' },
+    points: [{ ts: 3600, likes: 9930, deltas: { engagement: 9930 } }],
+    hourly_deltas: [{ ts: 0, delta_engagement: 9930 }] }
+  const seen = []
+  const server = createServer((request, response) => {
+    if (request.url === '/ping') return json(response, ping)
+    const url = new URL(request.url, 'http://127.0.0.1')
+    seen.push([decodeURIComponent(url.pathname), Object.fromEntries(url.searchParams)])
+    return json(response, url.pathname.endsWith('/works') ? cluster : history)
+  })
+  const definitions = tools({ url: await listen(server) })
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const worksTool = definitions.get('radar_cluster_works')
+  const historyTool = definitions.get('radar_work_history')
+  assert.deepEqual(worksTool.parameters.required, ['topic_id', 'cluster_id'])
+  assert.deepEqual(historyTool.parameters.required, ['platform', 'work_id'])
+  const works = await worksTool.execute({ topic_id: 17, cluster_id: 8, range: '7d', platform: 'B站', limit: 5, offset: 1 })
+  assert.deepEqual(works, cluster)
+  const [{ platform, work_id }] = works.items
+  assert.deepEqual(await historyTool.execute({ platform, work_id }), history)
+  assert.deepEqual(seen, [['/api/topics/17/clusters/8/works', { range: '7d', platform: 'B站', limit: '5', offset: '1' }],
+    ['/api/works/B站/video#42/history', { range: '24h' }]])
+  await assert.rejects(worksTool.execute({ topic_id: 17, cluster_id: -1 }), /Invalid cluster_id/)
+  await assert.rejects(historyTool.execute({ platform, work_id: '..' }), /Invalid work address/)
 })
 
 test('preserves all creator metrics and renders the Chinese traffic briefing', async t => {

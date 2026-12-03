@@ -113,6 +113,27 @@
               <button id="cluster-run" class="button primary small" type="button">运行语义聚类</button>
             </div>
           </div>
+          <div class="cluster-controls">
+            <div id="cluster-boards" class="cluster-boards" role="group" aria-label="子话题榜单"></div>
+            <div class="cluster-filters">
+              <label>排序
+                <select id="cluster-sort">
+                  <option value="resonance">综合共振热度</option>
+                  <option value="total">24h 总互动增量</option>
+                  <option value="discussion">讨论作者数</option>
+                  <option value="spike">爆发增速</option>
+                </select>
+              </label>
+              <label>驱动
+                <select id="cluster-drive">
+                  <option value="">全部驱动</option>
+                  <option value="group_resonance">仅群体共振</option>
+                  <option value="single_hit">单作驱动</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div id="cluster-highlights" class="cluster-highlights" role="group" aria-label="分平台热点速览" hidden></div>
           <div id="cluster-groups" class="cluster-groups" aria-label="大板块筛选" hidden></div>
           <div id="cluster-cards" class="cluster-cards"></div>
         </section>

@@ -3,7 +3,7 @@ import json
 import math
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS topic_timeseries (
     delta_engagement REAL NOT NULL DEFAULT 0,
     board_best_rank INTEGER,
     board_max_heat INTEGER,
-    normalized_index REAL NOT NULL DEFAULT 0,
+    normalized_index REAL,
     coverage INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (topic_id, granularity, platform, bucket_ts)
 )
@@ -153,6 +153,66 @@ CREATE TABLE IF NOT EXISTS tracker_schedule (
     rounds INTEGER NOT NULL DEFAULT 0, last_discovery_round INTEGER NOT NULL DEFAULT 0,
     token TEXT, expires_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS work_semantic_metadata (
+    platform TEXT NOT NULL, work_id TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (platform, work_id),
+    FOREIGN KEY (platform, work_id) REFERENCES tracked_works ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS work_embeddings (
+    platform TEXT NOT NULL, work_id TEXT NOT NULL, model_name TEXT NOT NULL,
+    author_id TEXT NOT NULL, clean_title TEXT NOT NULL, doc_text TEXT NOT NULL,
+    vector BLOB NOT NULL, dim INTEGER NOT NULL, sampled_at INTEGER NOT NULL,
+    PRIMARY KEY (platform, work_id, model_name)
+);
+CREATE TABLE IF NOT EXISTS discovered_clusters (
+    cluster_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    model_name TEXT NOT NULL, keywords_json TEXT NOT NULL, display_title TEXT NOT NULL,
+    macro_group INTEGER NOT NULL DEFAULT 0, macro_label TEXT NOT NULL DEFAULT '',
+    centroid BLOB NOT NULL, dim INTEGER NOT NULL, cohesion_score REAL NOT NULL,
+    work_count INTEGER NOT NULL DEFAULT 0, unique_authors INTEGER NOT NULL DEFAULT 0,
+    spike_ratio REAL NOT NULL DEFAULT 1.0, leading_platform TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active', first_seen INTEGER NOT NULL, last_active INTEGER NOT NULL,
+    metrics_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_discovered_clusters_topic ON discovered_clusters(topic_id,status,model_name);
+CREATE TABLE IF NOT EXISTS cluster_members (
+    topic_id INTEGER NOT NULL, platform TEXT NOT NULL, work_id TEXT NOT NULL,
+    cluster_id INTEGER NOT NULL DEFAULT -1, similarity REAL DEFAULT 0, updated_at INTEGER NOT NULL,
+    PRIMARY KEY (topic_id, platform, work_id),
+    FOREIGN KEY (topic_id, platform, work_id) REFERENCES topic_works ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cluster_members_cluster ON cluster_members(topic_id,cluster_id);
+CREATE TABLE IF NOT EXISTS cluster_timeseries (
+    cluster_id INTEGER NOT NULL REFERENCES discovered_clusters(cluster_id) ON DELETE CASCADE,
+    bucket_ts INTEGER NOT NULL, delta_engagement REAL NOT NULL DEFAULT 0,
+    delta_views REAL NOT NULL DEFAULT 0, delta_comments REAL NOT NULL DEFAULT 0,
+    normalized_index REAL NOT NULL DEFAULT 0, active_authors INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (cluster_id, bucket_ts)
+);
+CREATE TABLE IF NOT EXISTS macro_timeseries (
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    macro_group INTEGER NOT NULL, bucket_ts INTEGER NOT NULL,
+    delta_engagement REAL NOT NULL DEFAULT 0, delta_views REAL NOT NULL DEFAULT 0,
+    delta_comments REAL NOT NULL DEFAULT 0, normalized_index REAL NOT NULL DEFAULT 0,
+    active_authors INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (topic_id, macro_group, bucket_ts)
+);
+CREATE TABLE IF NOT EXISTS topic_cluster_state (
+    topic_id INTEGER PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
+    clustered_at INTEGER NOT NULL, engine TEXT NOT NULL, model_name TEXT NOT NULL,
+    window_start INTEGER NOT NULL, window_hours INTEGER NOT NULL,
+    guidance TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS tracker_clustering (
+    id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tracker_maintenance (
+    id INTEGER PRIMARY KEY CHECK(id=1), last_started_at INTEGER NOT NULL,
+    last_finished_at INTEGER NOT NULL DEFAULT 0, compacted_before INTEGER NOT NULL DEFAULT 0,
+    stats_json TEXT, error TEXT
+);
 """
 
 
@@ -178,6 +238,86 @@ def topic_row(row):
     for key in ("keywords", "exclude", "platforms"):
         result[key] = json.loads(result.pop(key + "_json"))
     return result
+
+
+def maintenance_status(conn):
+    row = conn.execute("""SELECT last_started_at,last_finished_at,stats_json,error
+        FROM tracker_maintenance WHERE id=1""").fetchone()
+    if row is None:
+        return {"state": "idle", "last_started_at": None, "last_finished_at": None, "stats": None, "error": None}
+    started, finished, stats, error = row
+    running = started > finished and now_ts() - started < HOUR
+    return {"state": "running" if running else ("failed" if error or started > finished else "completed"),
+            "last_started_at": started, "last_finished_at": finished or None,
+            "stats": json.loads(stats) if stats else None,
+            "error": error or ("维护任务中断" if started > finished and not running else None)}
+
+
+def run_maintenance(conn, *, run_retention_days=30, max_runs=2000, compact_metrics_after_days=30,
+                    only_if_due=False):
+    """Maintain an initialized database using a dedicated connection with no open transaction."""
+    if min(run_retention_days, max_runs, compact_metrics_after_days) < 0 or conn.in_transaction:
+        raise ValueError("维护需要空闲连接和非负保留参数")
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    wal_path = db_path + "-wal" if db_path else ""
+
+    def size(path):
+        try:
+            return Path(path).stat().st_size if path else 0
+        except FileNotFoundError:
+            return 0
+
+    started = now_ts()
+    cutoff = (started - compact_metrics_after_days * DAY) // DAY * DAY
+    before = size(db_path)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = maintenance_status(conn)
+        if current["state"] == "running" or (only_if_due and current["last_started_at"] is not None
+                                             and started - current["last_started_at"] < DAY):
+            return None
+        conn.execute("""INSERT INTO tracker_maintenance(id,last_started_at) VALUES (1,?)
+            ON CONFLICT(id) DO UPDATE SET last_started_at=excluded.last_started_at,
+            last_finished_at=0,error=NULL""", (started,))
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            deleted = conn.execute("DELETE FROM collector_runs WHERE started_at<?",
+                                   (started - run_retention_days * DAY,)).rowcount
+            deleted += conn.execute("""DELETE FROM collector_runs WHERE id IN (
+                SELECT id FROM collector_runs ORDER BY started_at DESC,id DESC LIMIT -1 OFFSET ?)""",
+                (max_runs,)).rowcount
+            # Keep an actual observation, preferring peak engagement and the latest timestamp on ties.
+            compacted = conn.execute("""DELETE FROM work_metrics WHERE rowid IN (
+                SELECT rid FROM (
+                    SELECT rowid AS rid,ROW_NUMBER() OVER (
+                        PARTITION BY platform,work_id,ts / ?
+                        ORDER BY engagement DESC,ts DESC) AS daily_rank
+                    FROM work_metrics WHERE ts<?) WHERE daily_rank>1)""", (DAY, cutoff)).rowcount
+            conn.execute("""UPDATE tracker_maintenance
+                SET compacted_before=MAX(compacted_before,?) WHERE id=1""", (cutoff,))
+        conn.execute("PRAGMA optimize")
+        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute("PRAGMA busy_timeout=500")
+        try:
+            busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            stats = {"runs_deleted": deleted, "metrics_compacted": compacted, "db_bytes_before": before,
+                     "db_bytes_after": size(db_path), "wal_bytes_after": size(wal_path),
+                     "checkpoint_busy": bool(busy), "free_pages": conn.execute("PRAGMA freelist_count").fetchone()[0]}
+            with conn:
+                conn.execute("UPDATE tracker_maintenance SET last_finished_at=?,stats_json=? WHERE id=1",
+                             (now_ts(), json.dumps(stats)))
+            # Checkpoint the small status update too, so a successful run leaves an empty WAL.
+            busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return stats | {"checkpoint_busy": bool(busy), "db_bytes_after": size(db_path),
+                            "wal_bytes_after": size(wal_path)}
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={timeout}")
+    except Exception:
+        with conn:
+            conn.execute("UPDATE tracker_maintenance SET last_finished_at=?,error=? WHERE id=1",
+                         (now_ts(), "SQLite 维护未完成"))
+        raise
 
 
 class Database:
@@ -207,6 +347,10 @@ class Database:
         finally:
             conn.close()
         return migrate_legacy_data(self)
+
+    def maintain(self, **options):
+        with closing(sqlite3.connect(self.path, timeout=15)) as conn:
+            return run_maintenance(conn, **options)
 
     def topics(self):
         with self.connect() as conn:
@@ -267,6 +411,16 @@ class Database:
             source=CASE WHEN ? OR excluded.pinned THEN excluded.source ELSE topic_works.source END""",
             (topic_id, work.platform, work.work_id, source or ("manual_pin" if pinned else "discovery"),
              int(pinned), ts, source is not None))
+        if work.description or work.tags or work.author_id or work.follower_count is not None:
+            conn.execute("""INSERT INTO work_semantic_metadata
+                (platform,work_id,description,tags_json,author_id,follower_count) VALUES (?,?,?,?,?,?)
+                ON CONFLICT(platform,work_id) DO UPDATE SET
+                description=COALESCE(NULLIF(excluded.description,''),work_semantic_metadata.description),
+                tags_json=COALESCE(NULLIF(excluded.tags_json,'[]'),work_semantic_metadata.tags_json),
+                author_id=COALESCE(NULLIF(excluded.author_id,''),work_semantic_metadata.author_id),
+                follower_count=COALESCE(excluded.follower_count,work_semantic_metadata.follower_count)""",
+                (work.platform, work.work_id, work.description, json.dumps(work.tags, ensure_ascii=False),
+                 work.author_id, work.follower_count))
 
     def store_metric(self, conn, platform, work_id, ts, point, source, *, allow_empty=False):
         values = {key: getattr(point, key) for key in METRICS}
@@ -313,8 +467,9 @@ class Database:
                     continue
                 age = now - (row["published"] or row["first_seen"])
                 recent = bucket_deltas(history.get(row["work_id"], []), HOUR, lower)
-                fast = sum(point["engagement"] for ts, point in recent.items() if ts >= bucket_at(now-6*HOUR, HOUR))
-                residual = sum(point["engagement"] for point in recent.values())
+                fast = sum(point.get("engagement", 0) for ts, point in recent.items()
+                           if ts >= bucket_at(now-6*HOUR, HOUR))
+                residual = sum(point.get("engagement", 0) for point in recent.values())
                 if age <= 3*DAY or fast >= 10:
                     current = "hot"
                 elif age <= 14*DAY or residual > 0:
@@ -440,30 +595,49 @@ def insert_topic(conn, name, keywords, exclude=(), platforms=tuple(PLATFORMS), s
     return topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (cursor.lastrowid,)).fetchone())
 
 
+def migrate_timeseries(conn):
+    previous = {row["name"]: row for row in conn.execute("PRAGMA table_info(topic_timeseries)")}
+    upgrade = bool(previous and "granularity" not in previous)
+    if upgrade:
+        conn.execute("ALTER TABLE topic_timeseries RENAME TO tracker_timeseries_upgrade")
+    conn.execute(TIMESERIES_TABLE)
+    if upgrade:
+        fields = ",".join(row["name"] for row in conn.execute("PRAGMA table_info(topic_timeseries)")
+                          if row["name"] in previous)
+        conn.execute(f"INSERT INTO topic_timeseries({fields}) SELECT {fields} FROM tracker_timeseries_upgrade")
+        conn.execute("DROP TABLE tracker_timeseries_upgrade")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_topic_ts_query
+                  ON topic_timeseries(topic_id,granularity,bucket_ts)""")
+    return upgrade
+
+
+def migrate_dynamics(conn):
+    # Add creator metadata and cluster snapshots in the existing initialization transaction.
+    for table, fields in (
+        ("discovered_clusters", {"metrics_json": "TEXT NOT NULL DEFAULT '{}'"}),
+        ("work_semantic_metadata", {"author_id": "TEXT", "follower_count": "INTEGER"}),
+    ):
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for field in fields.keys() - existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {field} {fields[field]}")
+
+
 def migrate_legacy_data(db, now=None):
     from .analytics import aggregate_topic
 
     now = now_ts() if now is None else now
     with db.connect(write=True) as conn:
-        previous = {row["name"] for row in conn.execute("PRAGMA table_info(topic_timeseries)")}
-        upgrade = bool(previous and "granularity" not in previous)
-        if upgrade:
-            conn.execute("ALTER TABLE topic_timeseries RENAME TO tracker_hourly_upgrade")
-        conn.execute(TIMESERIES_TABLE)
-        if upgrade:
-            columns = [row["name"] for row in conn.execute("PRAGMA table_info(topic_timeseries)")
-                       if row["name"] in previous]
-            fields = ",".join(columns)
-            conn.execute(f"INSERT INTO topic_timeseries({fields}) SELECT {fields} FROM tracker_hourly_upgrade")
-            conn.execute("DROP TABLE tracker_hourly_upgrade")
-        conn.execute("""CREATE INDEX IF NOT EXISTS idx_topic_ts_query
-                      ON topic_timeseries(topic_id,granularity,bucket_ts)""")
+        upgrade = migrate_timeseries(conn)
+        migrate_dynamics(conn)
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         imported = {"samples": 0, "board_items": 0, "works": 0}
         if "samples" in tables:
             imported["samples"] = conn.execute("""INSERT OR IGNORE INTO work_metrics
                 (platform,work_id,ts,comments,engagement,raw_source)
-                SELECT platform,id,t,n,n*3.0,'legacy_samples' FROM samples""").rowcount
+                SELECT s.platform,s.id,s.t,s.n,s.n*3.0,'legacy_samples' FROM samples s
+                WHERE s.t>=COALESCE((SELECT compacted_before FROM tracker_maintenance WHERE id=1),0)
+                OR NOT EXISTS (SELECT 1 FROM work_metrics m WHERE (m.platform,m.work_id)=(s.platform,s.id)
+                    AND m.ts>=s.t / ? * ? AND m.ts<(s.t / ? + 1) * ?)""", (DAY, DAY, DAY, DAY)).rowcount
         if "board_items" in tables:
             imported["board_items"] = conn.execute("""INSERT OR IGNORE INTO board_snapshots
                 (platform,board,ts,title,rank,url)

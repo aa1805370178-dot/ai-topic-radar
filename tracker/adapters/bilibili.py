@@ -33,7 +33,8 @@ class Bilibili(PlatformAdapter):
                         shares=metric_count(stats.get("share")), collects=metric_count(stats.get("favorite")),
                         danmaku=metric_count(stats.get("danmaku", stats.get("video_review")))),
             description=clean_text(row.get("desc") or row.get("description"), 1200),
-            locator=str(metric_count(row.get("aid") or row.get("id")) or ""))
+            locator=str(metric_count(row.get("aid") or row.get("id")) or ""),
+            tags=tuple(tag for raw in str(row.get("tag") or "").split(",") if (tag := clean_text(raw, 60)))[:20])
 
     def channels(self, stage):
         yield "cookie" if self.cookie else "cookie_missing"

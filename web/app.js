@@ -7,7 +7,9 @@ const stageLabels = {board: "热榜", resample: "回访", discover: "发现", ag
 const state = {id: null, overview: null, range: "24h", visible: new Set(names), curves: null,
     bucket: null, editing: null, work: null, revision: 0, chartRequest: 0, workRequest: 0,
     providers: null, providerError: "", analysisTopicId: null, analyses: [], analysisRecord: null,
-    selectedAnalysisId: null, analysisRequest: 0, analysisLoading: false};
+    selectedAnalysisId: null, analysisRequest: 0, analysisLoading: false,
+    metrics: null, metricsRequest: 0, metricsError: false,
+    clusters: null, clusterRequest: 0, clusterError: false, macroGroup: null, clusterLimit: 20};
 const number = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
 const fmt = (value) => value == null ? "—" : number.format(value);
 const dayFmt = new Intl.DateTimeFormat("zh-CN", {month: "numeric", day: "numeric", timeZone: "UTC"});
@@ -72,8 +74,10 @@ function svgElement(tag, attrs = {}) {
 function sparkline(points) {
     const width = 160, height = 24;
     const max = Math.max(1, ...points.map(({value}) => value));
-    const coordinates = points.map(({value}, index) =>
-        [index * width / Math.max(1, points.length - 1), height - 3 - value / max * (height - 6)]);
+    const duration = points.at(-1)?.ts - points[0]?.ts;
+    const coordinates = points.map(({value, ts}, index) =>
+        [width * (duration > 0 ? (ts - points[0].ts) / duration : index / Math.max(1, points.length - 1)),
+            height - 3 - value / max * (height - 6)]);
     const graphic = svgElement("svg", {viewBox: `0 0 ${width} ${height}`, class: "sparkline", "aria-hidden": "true", preserveAspectRatio: "none"});
     graphic.append(svgElement("polyline", {points: coordinates.map((xy) => xy.join(",")).join(" "),
         stroke: "#79a3f5", "stroke-width": 1.6, fill: "none", "vector-effect": "non-scaling-stroke"}));
@@ -177,10 +181,18 @@ function selectTopic(id) {
     if (state.id === id) return;
     state.id = id;
     state.curves = null;
+    state.clusters = null;
+    state.clusterError = false;
+    state.metrics = null;
+    state.metricsError = false;
+    state.macroGroup = null;
+    state.clusterLimit = 20;
+    renderClusters();
     state.bucket = null;
     state.revision++;
     renderOverview();
     setPlatformOptions(selected());
+    renderDiagnostics();
     refreshDetail().catch(report);
 }
 
@@ -194,13 +206,20 @@ async function refreshOverview(force = false) {
     const topic = selected();
     renderOverview();
     if (!topic) return;
+    renderDiagnostics();
     const changed = oldTopic?.id !== topic.id || oldTopic.platforms.join() !== topic.platforms.join();
     if (changed) setPlatformOptions(topic);
     if (changed || force || oldTopic.last_sampled_at !== topic.last_sampled_at) await refreshDetail();
+    else if (topic.clustered_at !== oldTopic.clustered_at) await loadClusters();
 }
 
 async function refreshDetail() {
-    await Promise.all([loadCurves(), loadWorks()]);
+    const revision = state.revision;
+    const results = await Promise.allSettled([loadCurves(), loadWorks(), loadClusters(), loadMetrics()]);
+    if (revision !== state.revision) return;
+    for (const result of results) {
+        if (result.status === "rejected") report(result.reason);
+    }
 }
 
 function rangeButtons() {
@@ -216,6 +235,204 @@ async function loadCurves() {
     if (request !== state.chartRequest) return;
     state.curves = result;
     renderTraffic();
+}
+
+async function loadClusters() {
+    const request = ++state.clusterRequest;
+    try {
+        const result = await api(`/api/topics/${state.id}/clusters?range=${state.range}&limit=100`);
+        if (request !== state.clusterRequest) return;
+        state.clusters = result;
+        state.clusterError = false;
+        if (!result.macro_groups.some((group) => group.macro_group === state.macroGroup)) state.macroGroup = null;
+        renderClusters();
+    } catch (error) {
+        if (request !== state.clusterRequest) return;
+        state.clusterError = true;
+        renderClusterStatus();
+    }
+}
+
+async function loadMetrics() {
+    const request = ++state.metricsRequest;
+    try {
+        const result = await api(`/api/topics/${state.id}/metrics?range=${state.range}`);
+        if (request !== state.metricsRequest) return;
+        state.metrics = result;
+        state.metricsError = false;
+    } catch (error) {
+        if (request !== state.metricsRequest) return;
+        state.metricsError = true;
+    }
+    renderDiagnostics();
+}
+
+const unitValue = (value, unit = "") => value == null ? "—" : fmt(value) + unit;
+const signedValue = (value) => value == null ? "—" : (value > 0 ? "+" : "") + fmt(value);
+
+function metricTiles(metrics, isTopic = false) {
+    const grid = el("span", null, isTopic ? "diagnostic-grid" : "cluster-metrics");
+    const basis = {views: "播放", engagement: "互动"}[metrics.outperformance_basis];
+    const spread = [metrics.active_platforms_count, metrics.enabled_platforms_count].join("/");
+    const acceleration = metrics.acceleration_ratio == null ? "—" : signedValue(metrics.acceleration_ratio * 100) + "%";
+    const items = [
+        ["新增作品速度", unitValue(metrics.new_works_velocity, " 件/h"), "近期每小时新发布或首次发现的作品数。"],
+        ["播放量增速", unitValue(metrics.views_per_hour, "/h"),
+            "近期每小时播放增量。相对基线 " + unitValue(metrics.views_growth_ratio, "×") + "。"],
+        ["流量加速度", signedValue(metrics.traffic_acceleration),
+            "近期每小时标准化流量减去基线速度。相对基线 " + acceleration + "。"],
+        ["独立作者增长", unitValue(metrics.new_authors_growth, " 位"),
+            "近期首次出现的独立作者数。相对基线 " + unitValue(metrics.author_growth_rate, "×") + "。"],
+        ["跨平台传播", spread,
+            "近期活跃平台数 / 已启用平台数。活跃平台：" + (metrics.active_platforms.join("、") || "无") + "。"],
+        ["小作者超额倍数", unitValue(metrics.small_creator_outperformance, "×"),
+            "剔除头部账号后与平台基线相比，超过 1.5 倍表示创作红利。依据：" + (basis || "暂无可比数据") + "。"],
+        ["内容供给增长", unitValue(metrics.supply_growth_rate, "×"), "近期每小时新增作品数与基线之比。"],
+        ["饱和指数", fmt(metrics.supply_saturation_index), "供给增长倍数减去单作品流量增长倍数，正值越大表示竞争越拥挤。"],
+    ];
+    for (const [label, value, tooltip] of items) {
+        const item = el("span", null, "cluster-metric");
+        item.title = tooltip;
+        item.setAttribute("aria-label", label + " " + value + "。" + tooltip);
+        if (isTopic) item.tabIndex = 0;
+        item.append(el("span", label, "cluster-metric-label"), el("span", value, "cluster-metric-value"));
+        grid.append(item);
+    }
+    return grid;
+}
+
+function renderDiagnostics() {
+    const payload = state.metrics;
+    const metrics = (payload?.topic_id === state.id && payload.range === state.range ? payload.metrics : null)
+        ?? (state.range === "24h" ? selected()?.metrics : null);
+    const body = $("#diagnostic-body");
+    $("#diagnostic-verdict").replaceChildren();
+    body.replaceChildren();
+    if (!metrics) {
+        body.append(el("p", state.metricsError ? "创作指标暂不可用" : "正在读取创作指标…", "muted"));
+        return;
+    }
+    const lifecycle = el("span", metrics.lifecycle_label, "cluster-lifecycle");
+    lifecycle.title = metrics.lifecycle_reason;
+    $("#diagnostic-verdict").append(lifecycle);
+    body.append(metricTiles(metrics, true));
+    body.append(el("p", "截至 " + date(metrics.window_end) + " · 最近 2 个完整小时与此前 6 小时对比", "diagnostic-window"));
+}
+
+function clusterCard(cluster) {
+    const card = el("details", null, "cluster-card");
+    const heading = el("summary");
+    heading.append(el("strong", cluster.display_title));
+    if (cluster.metrics) {
+        const lifecycle = el("span", cluster.lifecycle_label, "cluster-lifecycle");
+        lifecycle.title = cluster.metrics.lifecycle_reason;
+        heading.append(lifecycle);
+    }
+    const keywords = el("span", null, "cluster-keywords");
+    keywords.append(...cluster.keywords.map((word) => el("span", word)));
+    const facts = el("span", null, "cluster-facts");
+    facts.append(...[
+        `突增 ${fmt(cluster.spike_ratio)}×`, `内聚 ${fmt(cluster.cohesion_score)}`,
+        `${cluster.unique_authors} 位作者`, `${cluster.work_count} 件作品`, cluster.leading_platform,
+    ].filter(Boolean).map((fact) => el("span", fact)));
+    const workList = el("div", null, "cluster-members");
+    heading.append(keywords, facts);
+    if (cluster.metrics) heading.append(metricTiles(cluster.metrics));
+    if (cluster.series.length > 1) heading.append(sparkline(cluster.series));
+    card.append(heading, workList);
+    const topicId = state.id;
+    const range = state.range;
+    let loaded = 0;
+    function showWorks(items) {
+        for (const work of items) {
+            const row = el("div", null, "cluster-member");
+            row.append(button(work.title || work.work_id, () => openWork(work).catch(report), "work-name"),
+                el("span", `${work.platform} · 互动 +${fmt(work.delta_engagement)} · 播放 +${fmt(work.delta_views)}`, "muted"));
+            workList.append(row);
+        }
+    }
+    const loadMore = button("查看更多作品", async () => {
+        loadMore.disabled = true;
+        try {
+            const query = new URLSearchParams({range, limit: 12, offset: loaded});
+            const data = await api(`/api/topics/${topicId}/clusters/${cluster.cluster_id}/works?${query}`);
+            loadMore.remove();
+            showWorks(data.items);
+            loaded += data.items.length;
+            if (loaded < data.total && data.items.length) workList.append(loadMore);
+        } catch (error) { report(error); }
+        finally { loadMore.disabled = false; }
+    }, "button subtle small");
+    card.addEventListener("toggle", () => {
+        if (!card.open || loaded) return;
+        showWorks(cluster.top_works);
+        loaded = cluster.top_works.length;
+        if (loaded < cluster.work_count) workList.append(loadMore);
+    });
+    return card;
+}
+
+function renderClusterStatus() {
+    const data = state.clusters;
+    const status = $("#cluster-status");
+    if ($("#cluster-run").disabled) {
+        status.textContent = "正在本地编码和聚类…";
+    } else if (state.clusterError) {
+        status.textContent = "子话题暂不可用";
+    } else if (data?.engine) {
+        status.textContent = `${data.cluster_count} 个子话题 · ${data.total_works} 件作品 · 噪声 ${fmt(data.noise_ratio * 100)}% · ${date(data.clustered_at)}`
+            + (data.guidance ? ` · ${data.guidance}` : "");
+    } else {
+        status.textContent = data ? "尚无聚类结果" : "正在读取聚类结果…";
+    }
+}
+
+function renderClusters() {
+    const data = state.clusters;
+    const tabs = $("#cluster-groups");
+    const cards = $("#cluster-cards");
+    tabs.replaceChildren();
+    cards.replaceChildren();
+    tabs.hidden = !data?.macro_groups.length;
+    if (!data?.clusters.length) return;
+    for (const group of [{macro_group: null, macro_label: "全部"}, ...data.macro_groups]) {
+        const label = group.cluster_count ? `${group.macro_label} · ${group.cluster_count}` : group.macro_label;
+        const tab = button(label, () => {
+            state.macroGroup = group.macro_group;
+            state.clusterLimit = 20;
+            renderClusters();
+            [...tabs.children].find((node) => node.getAttribute("aria-pressed") === "true")?.focus();
+        }, "button subtle small");
+        tab.setAttribute("aria-pressed", String(state.macroGroup === group.macro_group));
+        tabs.append(tab);
+    }
+    const matches = data.clusters.filter((cluster) => state.macroGroup === null || cluster.macro_group === state.macroGroup);
+    cards.append(...matches.slice(0, state.clusterLimit).map(clusterCard));
+    if (state.clusterLimit < matches.length) {
+        cards.append(button("显示更多子话题", () => {
+            state.clusterLimit += 20;
+            renderClusters();
+            cards.querySelectorAll("summary")[state.clusterLimit - 20]?.focus();
+        }, "button subtle small"));
+    }
+}
+
+async function runClustering() {
+    const topicId = state.id;
+    const control = $("#cluster-run");
+    control.disabled = true;
+    control.textContent = "聚类运行中…";
+    renderClusterStatus();
+    try {
+        const result = await api(`/api/topics/${topicId}/cluster`, "POST", {prefer_gpu_qwen: $("#cluster-gpu").checked});
+        if (topicId === state.id) await loadClusters();
+        toast(`聚类完成 · ${result.cluster_count} 个子话题`);
+    } catch (error) { report(error); }
+    finally {
+        control.disabled = false;
+        control.textContent = "运行语义聚类";
+        renderClusterStatus();
+    }
 }
 
 function chart(container, series, options = {}) {
@@ -477,7 +694,7 @@ async function openWork(item) {
     dialog.showModal();
     state.work = await api(`/api/works/${encodeURIComponent(item.platform)}/${encodeURIComponent(item.work_id)}/history`);
     try {
-        const url = new URL(state.work.work.url);
+        const url = new URL(item.url || state.work.work.url);
         if (["https:", "http:"].includes(url.protocol)) {
             $("#work-link").href = url;
             $("#work-link").hidden = false;
@@ -625,6 +842,17 @@ async function loadRuns() {
         return card;
     }));
     if (!items.length) $("#run-items").append(el("p", "尚无采集记录", "muted"));
+}
+
+let maintaining = false;
+async function loadMaintenanceStatus() {
+    const data = await api("/api/maintenance/status");
+    if (maintaining) return;
+    const status = $("#maintenance-status");
+    $("#maintenance-run").disabled = data.state === "running";
+    status.hidden = data.state === "idle";
+    status.textContent = data.state === "running" ? "正在维护 SQLite…" : data.error ||
+        (data.stats ? `上次维护 ${date(data.last_finished_at)} · 清理 ${fmt(data.stats.runs_deleted)} 条日志 · 压缩 ${fmt(data.stats.metrics_compacted)} 条采样 · WAL ${fmt(data.stats.wal_bytes_after)} 字节` : "");
 }
 
 const analysisStatuses = {running: "分析中", completed: "已完成", failed: "失败"};
@@ -949,7 +1177,7 @@ async function poll() {
                 toast(task.message);
             }
         }
-        if ($("#runs-dialog").open) await loadRuns();
+        if ($("#runs-dialog").open) await Promise.all([loadRuns(), loadMaintenanceStatus()]);
     } catch (error) {
         if (!state.overview) $("#scheduler-status").textContent = "本机服务连接失败";
     } finally {
@@ -1003,6 +1231,7 @@ $("#agent-config-open").onclick = () => openAgentConfig().catch(report);
 $("#agent-config-form").onsubmit = saveAgentConfig;
 $("#analysis-run").onclick = startAnalysis;
 $("#analysis-copy-prompt").onclick = () => copyAnalysisPrompt().catch(report);
+$("#cluster-run").onclick = () => runClustering().catch(report);
 $("#pin-form").onsubmit = async (event) => {
     event.preventDefault();
     const input = $("#pin-url");
@@ -1016,17 +1245,43 @@ $("#pin-form").onsubmit = async (event) => {
 };
 $("#ranges").addEventListener("click", (event) => {
     if (!event.target.dataset.range) return;
+    if (state.range === event.target.dataset.range) return;
     state.range = event.target.dataset.range;
+    state.metricsError = false;
+    state.clusters = null;
+    state.clusterError = false;
+    renderDiagnostics();
+    renderClusters();
     rangeButtons();
     drill(null);
     loadCurves().catch(report);
+    loadClusters().catch(report);
+    loadMetrics().catch(report);
 });
 $("#granularity").onchange = () => { drill(null); loadCurves().catch(report); };
 $("#metric").onchange = () => { loadCurves().catch(report); if (state.bucket !== null) loadWorks().catch(report); };
 $("#clear-drill").onclick = () => drill(null);
 $("#work-platform").onchange = $("#work-sort").onchange = () => loadWorks().catch(report);
 $("#work-metric").onchange = renderWork;
-$("#runs-open").onclick = () => { $("#runs-dialog").showModal(); loadRuns().catch(report); };
+$("#runs-open").onclick = () => {
+    $("#runs-dialog").showModal();
+    Promise.all([loadRuns(), loadMaintenanceStatus()]).catch(report);
+};
+$("#maintenance-run").onclick = async () => {
+    const control = $("#maintenance-run");
+    const status = $("#maintenance-status");
+    maintaining = control.disabled = true;
+    status.hidden = false;
+    status.textContent = "正在维护 SQLite…";
+    try {
+        await api("/api/maintenance", "POST");
+        await loadRuns();
+    } catch (error) { report(error); }
+    finally {
+        maintaining = control.disabled = false;
+        loadMaintenanceStatus().catch(report);
+    }
+};
 let resizeTimer;
 window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);

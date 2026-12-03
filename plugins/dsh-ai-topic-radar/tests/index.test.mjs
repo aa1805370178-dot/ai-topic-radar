@@ -26,7 +26,7 @@ function json(response, data, status = 200) {
 
 const ping = { ok: true, service: 'ai-topic-radar', version: '2.0.0' }
 
-test('registers seven Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
+test('registers nine Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
   const seen = []
   const masked = { platforms: { 'B站': { configured: true, masked_preview: 'cookie=***' } } }
   const server = createServer(async (request, response) => {
@@ -49,7 +49,7 @@ test('registers seven Cordis tools with raw schemas and calls the expected HTTP 
   t.after(() => new Promise(resolve => server.close(resolve)))
   assert.equal(name, 'dsh-ai-topic-radar')
   assert.deepEqual(inject, ['tools'])
-  assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_topic_curves',
+  assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_agent_summary', 'radar_topic_curves', 'radar_topic_clusters',
     'radar_manage_topic', 'radar_ingest_metrics', 'radar_run_sample', 'radar_schedule_status', 'radar_auth_status'])
   for (const definition of definitions.values()) {
     assert.equal(definition.parameters.type, 'object')
@@ -62,9 +62,13 @@ test('registers seven Cordis tools with raw schemas and calls the expected HTTP 
   assert.deepEqual((await call('traffic_summary', {})).query, { range: '24h', top_works: '5' })
   assert.deepEqual((await call('traffic_summary', { topic_id: 17, period: '7d', top_works: 0 })).query,
     { topic_id: '17', range: '7d', top_works: '0' })
+  assert.deepEqual(await call('agent_summary', { topic_id: 17 }),
+    { method: 'GET', path: '/api/agent/summary', query: { topic_id: '17', range: '24h', top_works: '5' }, body: null })
   assert.deepEqual(await call('topic_curves', { topic_id: 17, platforms: ['B站', '微博'] }),
     { method: 'GET', path: '/api/topics/17/curves',
       query: { range: '24h', granularity: 'hour', metric: 'normalized_index', platforms: 'B站,微博' }, body: null })
+  assert.deepEqual(await call('topic_clusters', { topic_id: 17, period: '7d', limit: 2 }),
+    { method: 'GET', path: '/api/topics/17/clusters', query: { range: '7d', limit: '2' }, body: null })
   assert.deepEqual(await call('manage_topic', { action: 'list' }), { topics: [{ id: 17 }] })
   const created = await call('manage_topic', { action: 'create', name: 'AI', keywords: ['AI'], extra: 'ignored' })
   assert.deepEqual(created, { method: 'POST', path: '/api/topics', query: {}, body: { name: 'AI', keywords: ['AI'] } })
@@ -79,6 +83,36 @@ test('registers seven Cordis tools with raw schemas and calls the expected HTTP 
     { method: 'GET', path: '/api/schedule', query: { limit_runs: '3' }, body: null })
   assert.deepEqual(await call('auth_status', {}), masked)
   await assert.rejects(call('topic_curves', { topic_id: '../auth' }), /positive integer/)
+})
+
+test('preserves all creator metrics and renders the Chinese traffic briefing', async t => {
+  const metrics = { new_works_velocity: 2, views_growth_rate: null, views_per_hour: null,
+    views_growth_ratio: null, traffic_acceleration: 3, acceleration_ratio: .6, new_authors_growth: 4,
+    author_growth_rate: 2, cross_platform_spread: .5, active_platforms: ['微博', '小红书'],
+    active_platforms_count: 2, enabled_platforms_count: 4, small_creator_outperformance: 2.1,
+    outperformance_basis: 'engagement', supply_growth_rate: 1.2, supply_saturation_index: -.1,
+    lifecycle_stage: 'exploding', lifecycle_label: '爆发期', lifecycle_reason: '作者扩散', window_end: 3600 }
+  const topic = { topic_id: 17, lifecycle_label: '爆发期', metrics,
+    clusters: [{ cluster_id: 4, lifecycle_label: '爆发期', metrics }] }
+  const markdown = '# AI 热点雷达\n- 爆发期 · 小作者超额倍数 2.1×（互动） · 饱和指数 -0.1'
+  const summary = { topics: [{ ...topic, semantic_clusters: topic }], markdown }
+  const server = createServer((request, response) => {
+    if (request.url === '/ping') return json(response, ping)
+    const path = new URL(request.url, 'http://127.0.0.1').pathname
+    return json(response, path === '/api/agent/summary' ? summary : topic)
+  })
+  const definitions = tools({ url: await listen(server) })
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const clusters = definitions.get('radar_topic_clusters')
+  const clusterData = await clusters.execute({ topic_id: 17 })
+  assert.deepEqual(clusterData, topic)
+  assert.deepEqual(JSON.parse(clusters.output.render({}, clusterData)[0].text), topic)
+  const traffic = definitions.get('radar_traffic_summary')
+  const trafficData = await traffic.execute({ topic_id: 17 })
+  assert.deepEqual(trafficData, summary)
+  const [briefing, raw] = traffic.output.render({}, trafficData)
+  assert.equal(briefing.text, markdown)
+  assert.deepEqual(JSON.parse(raw.text).topics[0].semantic_clusters.clusters[0].metrics, metrics)
 })
 
 test('forwards BYOD work observations and board snapshots as JSON', async t => {

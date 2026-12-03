@@ -7,13 +7,38 @@ from pathlib import Path
 
 from tracker import PLATFORMS
 from tracker.analytics import aggregate_topic
-from tracker.db import DEFAULT_DB, Database, topic_row
+from tracker.clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
+from tracker.db import DEFAULT_DB, Database, migrate_timeseries, topic_row
 from tracker.scheduler import Scheduler
 from tracker.vault import BrowserLogin, Vault, VaultError
 
 
 def output(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def print_cluster_table(result):
+    def number(value, suffix="", spec=".4g"):
+        return "—" if value is None else format(value, spec) + suffix
+
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+    lines = ["子话题前 5 名（按 24 小时互动增量）",
+             "| 子话题 | 生命周期 | 新作品/小时 | 播放/小时（基线倍数） | 流量加速度（基线变化） | 新作者（基线倍数） | 跨平台 | 小作者超额 | 供给倍数（饱和指数） |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for cluster in result["clusters"][:5]:
+        metrics = cluster["metrics"]
+        basis = {"views": "（播放）", "engagement": "（互动）", None: ""}[metrics["outperformance_basis"]]
+        cells = [cluster["display_title"].replace("|", "｜"), cluster["lifecycle_label"],
+                 number(metrics["new_works_velocity"]),
+                 f"{number(metrics['views_per_hour'])}（{number(metrics['views_growth_ratio'], '×')}）",
+                 f"{number(metrics['traffic_acceleration'], spec='+.4g')}（{number(metrics['acceleration_ratio'], spec='+.1%')}）",
+                 f"{metrics['new_authors_growth']}（{number(metrics['author_growth_rate'], '×')}）",
+                 f"{metrics['active_platforms_count']}/{metrics['enabled_platforms_count']}",
+                 f"{number(metrics['small_creator_outperformance'], '×')}{basis}",
+                 f"{number(metrics['supply_growth_rate'], '×')}（{number(metrics['supply_saturation_index'])}）"]
+        lines.append("| " + " | ".join(cells) + " |")
+    print("\n".join(lines) if result["clusters"] else "暂无子话题可展示。", file=sys.stderr)
 
 
 def main():
@@ -29,8 +54,14 @@ def main():
     run.add_argument("--topic-id", type=int)
     run.add_argument("--due", action="store_true", help="只采集已到期的启用话题")
     commands.add_parser("mcp", help="启动 Agent MCP stdio 服务")
+    cluster = commands.add_parser("cluster", help="运行本地语义清洗与聚类")
+    cluster.add_argument("--topic-id", required=True, type=int)
+    cluster.add_argument("--window-hours", type=int, default=72)
+    cluster.add_argument("--prefer-gpu-qwen", action="store_true")
+    commands.add_parser("maintenance", help="清理采集日志、压缩旧采样并收拢 SQLite WAL")
     commands.add_parser("migrate", help="无损导入旧库")
-    commands.add_parser("reaggregate", help="重算现有话题的小时和日曲线")
+    reaggregate = commands.add_parser("reaggregate", help="重算现有话题的小时和日曲线")
+    reaggregate.add_argument("--topic-id", type=int)
     add = commands.add_parser("add-topic", help="添加长期追踪话题")
     add.add_argument("name")
     add.add_argument("--keywords", nargs="+", required=True)
@@ -59,8 +90,15 @@ def main():
             parser.error("SQLite 数据库不存在")
         with db.connect(write=True) as conn:
             topics = [topic_row(row) for row in conn.execute("SELECT * FROM topics ORDER BY id")]
-            rows = sum(aggregate_topic(conn, topic, since=0) for topic in topics)
-        output({"topics": len(topics), "rows": rows})
+            selected = [topic for topic in topics if args.topic_id in (None, topic["id"])]
+            if args.topic_id is not None and not selected:
+                parser.error("话题不存在")
+            if migrate_timeseries(conn):
+                for topic in topics:
+                    if topic not in selected:
+                        aggregate_topic(conn, topic)
+            rows = sum(aggregate_topic(conn, topic) for topic in selected)
+        output({"topics": len(selected), "rows": rows})
         return 0
     vault = Vault(db.path.parent / "secrets.json")
     if args.command == "auth-status":
@@ -70,6 +108,21 @@ def main():
             parser.exit(1, str(exc)+"\n")
         return 0
     migration = db.initialize()
+    if args.command == "cluster":
+        try:
+            result = ZeroCostTopicEngine(db).run(args.topic_id, prefer_gpu_qwen=args.prefer_gpu_qwen,
+                                                 window_hours=args.window_hours)
+        except (ClusteringBusy, ClusteringUnavailable, LookupError, ValueError) as exc:
+            parser.exit(1, str(exc) + "\n")
+        output(result)
+        print_cluster_table(result)
+        return 0
+    if args.command == "maintenance":
+        result = db.maintain()
+        if result is None:
+            parser.exit(1, "SQLite 维护正在运行\n")
+        output(result)
+        return 0
     if args.command == "migrate":
         output(migration)
         return 0
@@ -91,6 +144,7 @@ def main():
         parser.error("话题不存在")
     scheduler = Scheduler(db, vault, BrowserLogin(vault))
     try:
+        scheduler.schedule_maintenance()
         tasks = (scheduler.trigger_all(force=not args.due) if args.topic_id is None
                  else [scheduler.trigger(args.topic_id, force=not args.due)])
         done = scheduler.wait(tasks)

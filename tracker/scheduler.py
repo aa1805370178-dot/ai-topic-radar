@@ -1,5 +1,6 @@
 """Run the same discovery and revisit pipeline in the service and CLI."""
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -13,12 +14,14 @@ from itertools import zip_longest
 from .adapters import get_adapter
 from .adapters.public_boards import fetch_public_boards
 from .analytics import aggregate_topic, matches, topic_max_gap
-from .db import now_ts
+from .clustering import GPU_MODEL, ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
+from .db import DAY, HOUR, now_ts
 from .vault import VaultError
 
 WINDOWS_TASK = "Lux-AI-Topic-Radar-Tracker"
 CRON_MARKER = "# ai-topic-radar-tracker"
 DASHBOARD_URL = "http://127.0.0.1:8765"
+logger = logging.getLogger(__name__)
 
 
 def os_schedule():
@@ -82,6 +85,10 @@ class Scheduler:
         self.clock_lock = threading.Lock()
         self.tasks, self.pending = {}, {}
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="topic")
+        self.cluster_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="semantic")
+        self.cluster_pending = set()
+        self.maintenance_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="maintenance")
+        self.maintenance_due = 0
         self.thread = None
         self.next_check_at = None
 
@@ -98,6 +105,7 @@ class Scheduler:
             with self.lock:
                 self.next_check_at = now_ts()+self.tick_seconds
             try:
+                self.schedule_maintenance()
                 self.trigger_all(force=False)
             except Exception:
                 # A temporary filesystem or SQLite error should not stop scheduled checks.
@@ -117,6 +125,48 @@ class Scheduler:
         self.stop_event.set()
         self.pause()
         self.pool.shutdown(wait=True)
+        self.cluster_pool.shutdown(wait=True)
+        self.maintenance_pool.shutdown(wait=True)
+
+    def schedule_maintenance(self):
+        with self.lock:
+            now = now_ts()
+            if now < self.maintenance_due or self.stop_event.is_set():
+                return
+            self.maintenance_due = now + HOUR
+            self.maintenance_pool.submit(self._maintain)
+
+    def _maintain(self):
+        try:
+            stats = self.db.maintain(only_if_due=True)
+            if stats is not None:
+                with self.lock:
+                    self.maintenance_due = now_ts() + DAY
+        except Exception:
+            logger.warning("Scheduled SQLite maintenance failed")
+
+    def refresh_clusters(self, topic_id):
+        with self.lock:
+            if topic_id not in self.cluster_pending and not self.stop_event.is_set():
+                self.cluster_pending.add(topic_id)
+                self.cluster_pool.submit(self._cluster, topic_id)
+
+    def _cluster(self, topic_id):
+        try:
+            engine = ZeroCostTopicEngine(self.db)
+            with self.db.connect() as conn:
+                state = conn.execute("SELECT * FROM topic_cluster_state WHERE topic_id=?", (topic_id,)).fetchone()
+                works = conn.execute("SELECT COUNT(*) FROM topic_works WHERE topic_id=?", (topic_id,)).fetchone()[0]
+            if works >= engine.min_cluster_size and (state is None or state["clustered_at"] + HOUR <= now_ts()):
+                engine.run(topic_id, prefer_gpu_qwen=bool(state and state["model_name"] == GPU_MODEL),
+                           window_hours=state["window_hours"] if state else 72)
+        except (ClusteringBusy, ClusteringUnavailable, LookupError):
+            pass
+        except Exception as exc:
+            logger.warning("Scheduled semantic clustering failed (%s)", type(exc).__name__)
+        finally:
+            with self.lock:
+                self.cluster_pending.discard(topic_id)
 
     def status(self):
         with self.lock:
@@ -152,9 +202,6 @@ class Scheduler:
         with self.lock:
             if topic_id in self.pending:
                 return self.task(self.pending[topic_id])
-            stale = [key for key, task in self.tasks.items() if task["finished_at"] is not None]
-            for key in stale[:-100]:
-                del self.tasks[key]
             task_id = uuid.uuid4().hex
             task = {"task_id": task_id, "topic_id": topic_id, "state": "queued", "started_at": None,
                     "finished_at": None, "message": "等待采样"}
@@ -171,8 +218,9 @@ class Scheduler:
 
     def wait(self, tasks):
         while True:
-            states = [self.task(task["task_id"]) for task in tasks]
-            if all(task and task["finished_at"] is not None for task in states):
+            states = [self.task(task["task_id"]) or (task | {"state": "expired", "finished_at": now_ts()})
+                      for task in tasks]
+            if all(task["finished_at"] is not None for task in states):
                 return states
             time.sleep(.1)
 
@@ -243,9 +291,16 @@ class Scheduler:
                     self.db.finish(topic_id, task_id, now_ts(), completed=completed, discovered=discovered)
             except Exception:
                 state, message = "failed", "采样状态无法写入数据库"
+            if completed and state == "completed":
+                self.refresh_clusters(topic_id)
             with self.lock:
                 self._update(task_id, state=state, message=message, finished_at=now_ts())
                 self.pending.pop(topic_id, None)
+                # Move completed entries to the end so same-second finishes preserve completion order.
+                self.tasks[task_id] = self.tasks.pop(task_id)
+                finished = [key for key, task in self.tasks.items() if task["finished_at"] is not None]
+                for key in finished[:-100]:
+                    del self.tasks[key]
 
     def _aggregate(self, topic_id, start, lost, earliest):
         from .db import topic_row
@@ -373,7 +428,8 @@ class Scheduler:
 
     @staticmethod
     def _clean(item, redact):
-        return replace(item, title=redact(item.title), author=redact(item.author), url=redact(item.url))
+        return replace(item, title=redact(item.title), author=redact(item.author), url=redact(item.url),
+                       description=redact(item.description), tags=tuple(map(redact, item.tags)))
 
     def _log(self, topic_id, platform, stage, start, provider, ok, found, sampled, notes):
         auth = "凭证通道" if any(p in provider.split("+") for p in ("cookie", "browser", "open_api", "tikhub")) else "公开或降级"

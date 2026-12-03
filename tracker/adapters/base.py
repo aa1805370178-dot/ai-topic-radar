@@ -47,6 +47,9 @@ class NormalizedWork:
     metrics: MetricPoint = field(default_factory=MetricPoint)
     description: str = ""
     locator: str = ""
+    tags: tuple[str, ...] = ()
+    author_id: str = ""
+    follower_count: int | None = None
 
 
 @dataclass(frozen=True)

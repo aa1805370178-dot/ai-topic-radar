@@ -10,6 +10,7 @@ from tracker import METRICS, PLATFORMS, ROOT, engagement
 from tracker.adapters.base import BoardEntry, MetricPoint, NormalizedWork
 from tracker.analytics import (MAX_GAP, aggregate_topic, bucket_deltas, counter_deltas, curves,
                                detect_peaks, empty_bucket, list_works, normalized_index, topic_summary)
+from tracker.creator_metrics import LIFECYCLE_LABELS, TopicDynamics, lifecycle_stage
 from tracker.db import DAY, HOUR, Database
 
 
@@ -17,7 +18,151 @@ def observation(ts, **values):
     return dict.fromkeys(METRICS) | values | {"ts": ts}
 
 
+class TopicDynamicsTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.db = Database(Path(folder) / "metrics.sqlite")
+        self.db.initialize()
+        self.topic = self.db.create_topic(name="创作者", keywords=["AI"], platforms=["B站", "微博", "小红书"])
+        self.end = 100 * DAY
+        self.split = self.end - 2 * HOUR
+        self.start = self.split - 6 * HOUR
+
+    def add(self, conn, key, author, added, points=(), *, platform="B站", published=0, author_id="", in_topic=True):
+        if in_topic:
+            work = NormalizedWork(platform, key, key, "", author=author, published=published, author_id=author_id)
+            self.db.attach(conn, self.topic["id"], work, added)
+        for ts, counters in points:
+            self.db.store_metric(conn, platform, key, ts, MetricPoint(**counters), "fixture")
+
+    def test_all_metrics_use_complete_windows_and_platform_wide_baseline(self):
+        with self.db.connect(write=True) as conn:
+            self.add(conn, "lead", "主创", self.start - 1,
+                     [(self.start, {"views": 0}), (self.split, {"views": 60}), (self.end, {"views": 120})])
+            self.add(conn, "small", "同名", self.split + 1,
+                     [(self.split + 1, {"views": 10}), (self.end, {"views": 30}), (self.end + 1, {"views": 3000})],
+                     author_id="one-account")
+            self.add(conn, "repeat", "改名", self.split + 2, published=self.split, author_id="one-account")
+            self.add(conn, "weibo-new", "同名", self.split + 3, platform="微博")
+            self.add(conn, "weibo-prior", "基线作者", self.start, platform="微博")
+            self.add(conn, "masked", "***", self.start + 1)
+            self.add(conn, "current-hour", "暂不纳入", self.end)
+            self.add(conn, "disabled", "停用平台", self.split, platform="抖音")
+            self.add(conn, "other-topic", "外部作者", self.start,
+                     [(self.start, {"views": 0}), (self.split, {"views": 12})], in_topic=False)
+            dynamics = TopicDynamics(conn, self.topic, self.end)
+            result = dynamics.metrics()
+            self.assertEqual(result, topic_summary(conn, self.topic, self.end)["metrics"])
+        self.assertEqual(result["window_end"], self.end)
+        self.assertEqual(result["new_works_velocity"], 1.5)
+        self.assertEqual((result["views_growth_rate"], result["views_per_hour"], result["views_growth_ratio"]), (40, 40, 4))
+        self.assertEqual((result["traffic_acceleration"], result["acceleration_ratio"]), (.005, 3))
+        self.assertEqual((result["new_authors_growth"], result["author_growth_rate"]), (2, 6))
+        self.assertEqual((result["active_platforms"], result["active_platforms_count"], result["enabled_platforms_count"]),
+                         (["B站", "微博"], 2, 3))
+        self.assertEqual(result["cross_platform_spread"], .6667)
+        self.assertEqual((result["small_creator_outperformance"], result["outperformance_basis"]), (1.6667, "views"))
+        self.assertEqual((result["supply_growth_rate"], result["supply_saturation_index"]), (4.5, 2.5))
+        self.assertEqual((result["lifecycle_stage"], result["lifecycle_label"]), ("saturated", "饱和期"))
+        subgroup = dynamics.metrics([("B站", "small"), ("B站", "repeat")])
+        self.assertEqual((subgroup["new_authors_growth"], subgroup["new_works_velocity"]), (1, 1))
+        self.assertIsNone(subgroup["supply_growth_rate"])
+
+    def test_engagement_fallback_and_observed_zero_views(self):
+        with self.db.connect(write=True) as conn:
+            for key, count in (("lead", 260), ("small", 100)):
+                self.add(conn, key, key, self.start - HOUR,
+                         [(self.start, {"likes": 0}), (self.split, {"likes": 60}), (self.end, {"likes": count})],
+                         platform="微博")
+            result = TopicDynamics(conn, self.topic, self.end).metrics()
+            self.assertIsNone(result["views_per_hour"])
+            self.assertIsNone(result["views_growth_ratio"])
+            self.assertEqual((result["small_creator_outperformance"], result["outperformance_basis"]), (2, "engagement"))
+            self.assertEqual(result["lifecycle_stage"], "exploding")
+            self.add(conn, "zero", "零播放", self.start - 1,
+                     [(self.start, {"views": 0}), (self.split, {"views": 12}), (self.end, {"views": 12})])
+            measured = TopicDynamics(conn, self.topic, self.end).metrics([("B站", "zero")])
+        self.assertEqual((measured["views_per_hour"], measured["views_growth_ratio"]), (0, 0))
+        self.assertLess(measured["traffic_acceleration"], 0)
+        self.assertEqual(measured["acceleration_ratio"], -1)
+        self.assertEqual(measured["lifecycle_label"], "衰退期")
+        self.assertIsNone(measured["small_creator_outperformance"])
+        self.assertIsNone(measured["outperformance_basis"])
+
+    def test_historical_author_medians_exclude_top_tier_even_when_not_the_lead(self):
+        with self.db.connect(write=True) as conn:
+            for author in range(5):
+                for work in range(3):
+                    self.add(conn, f"history-{author}-{work}", f"作者{author}", self.start - DAY,
+                             [(self.start - HOUR, {"views": (author + 1) * 100 + work})])
+            for author, gain in ((0, 80), (4, 40)):
+                self.add(conn, f"current-{author}", f"作者{author}", self.start - DAY,
+                         [(self.start, {"views": 0}), (self.split, {"views": 60}), (self.end, {"views": 60 + gain})])
+            result = TopicDynamics(conn, self.topic, self.end).metrics([("B站", "current-0"), ("B站", "current-4")])
+        self.assertEqual((result["small_creator_outperformance"], result["outperformance_basis"]), (4, "views"))
+
+    def test_returning_author_and_late_discovery_do_not_inflate_supply_or_diffusion(self):
+        with self.db.connect(write=True) as conn:
+            self.add(conn, "old", "作者", self.split + 1, published=self.start - DAY)
+            self.add(conn, "new", "作者", self.split + 2)
+            self.add(conn, "future", "下一小时", self.end)
+            result = TopicDynamics(conn, self.topic, self.end + 42).metrics()
+        self.assertEqual((result["new_works_velocity"], result["new_authors_growth"]), (.5, 0))
+        self.assertIsNone(result["traffic_acceleration"])
+        self.assertEqual(result["lifecycle_label"], "萌芽期")
+
+    def test_lifecycle_transitions_and_chinese_labels(self):
+        defaults = dict(recent_traffic=0, prior_traffic=None, acceleration_ratio=None, works_velocity=0,
+                        new_authors=0, dividend=None, supply_growth=None, saturation=None)
+        sequence = [
+            ("quiet", "平静期", {}),
+            ("emerging", "萌芽期", dict(works_velocity=.5, new_authors=1)),
+            ("exploding", "爆发期", dict(recent_traffic=3, prior_traffic=2, acceleration_ratio=.5, new_authors=2)),
+            ("exploding", "爆发期", dict(recent_traffic=3, dividend=1.51)),
+            ("peaking", "高峰期", dict(recent_traffic=3, prior_traffic=3, acceleration_ratio=0, dividend=1.5)),
+            ("saturated", "饱和期", dict(recent_traffic=3, prior_traffic=3, supply_growth=1.25, saturation=.5)),
+            ("declining", "衰退期", dict(recent_traffic=3, prior_traffic=4, acceleration_ratio=-.25)),
+            ("quiet", "平静期", dict(recent_traffic=None, prior_traffic=3)),
+        ]
+        for stage, label, values in sequence:
+            with self.subTest(stage=stage, values=values):
+                actual, reason = lifecycle_stage(**(defaults | values))
+                self.assertEqual((actual, LIFECYCLE_LABELS[actual]), (stage, label))
+                self.assertTrue(reason)
+
+
+
 class TrackerAnalyticsTests(unittest.TestCase):
+    def test_legacy_comment_only_trailing_hour_is_unknown_but_measured_zero_survives(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite")
+            db.initialize()
+            topic = db.topics()[0]
+            trailing = 1796281200
+            with db.connect(write=True) as conn:
+                for i in range(27):
+                    work = NormalizedWork("B站", f"legacy-{i}", "AI 作品", "")
+                    db.attach(conn, topic["id"], work, trailing, source="legacy_import")
+                    db.store_metric(conn, "B站", work.work_id, trailing, MetricPoint(comments=5), "legacy_samples")
+                work = NormalizedWork("B站", "resampled", "AI 作品", "")
+                db.attach(conn, topic["id"], work, trailing - HOUR)
+                for ts, count in ((trailing - HOUR, 10), (trailing, 200)):
+                    db.store_metric(conn, "B站", work.work_id, ts - 1, MetricPoint(views=count), "resample")
+                aggregate_topic(conn, topic)
+                args = (topic["id"], "B站", trailing)
+                row = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=? AND platform=?
+                    AND granularity='hour' AND bucket_ts=?""", args).fetchone()
+                self.assertEqual((row["tracked_works"], row["delta_views"], row["delta_engagement"]), (27, 0, 0))
+                self.assertIsNone(row["normalized_index"])
+                result = curves(conn, topic, "all", "hour", "normalized_index", ["B站"], trailing + 1)
+                self.assertEqual(result["series"]["B站"][-1], {"ts": trailing, "value": None})
+                self.assertGreater(result["series"]["B站"][-2]["value"], 0)
+                for ts in (trailing + 1, trailing + 10):
+                    db.store_metric(conn, "B站", "legacy-0", ts, MetricPoint(comments=5), "resample")
+                aggregate_topic(conn, topic)
+                result = curves(conn, topic, "all", "hour", "normalized_index", ["B站"], trailing + 10)
+                self.assertEqual(result["series"]["B站"][-1], {"ts": trailing, "value": 0.0})
+
     def test_engagement_nulls_zero_and_weights(self):
         self.assertIsNone(engagement({"views": 120}))
         self.assertEqual(engagement({"likes": 0, "comments": None}), 0)
@@ -140,7 +285,8 @@ class TrackerAnalyticsTests(unittest.TestCase):
                     self.assertEqual([row["granularity"] for row in rows], ["day", "hour", "hour"])
                     for row in rows:
                         width = DAY if row["granularity"] == "day" else HOUR
-                        self.assertEqual(row["normalized_index"], normalized_index("B站", row, width))
+                        expected = normalized_index("B站", row, width)
+                        self.assertEqual(row["normalized_index"], expected)
 
     def test_hour_day_raw_and_drilldown_match_metric_inputs(self):
         with tempfile.TemporaryDirectory() as folder:

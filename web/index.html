@@ -56,6 +56,14 @@
 
         <section id="kpis" class="kpis" aria-label="话题核心指标"></section>
 
+        <section class="section-block diagnostic-panel" aria-labelledby="diagnostic-heading">
+          <div class="panel-head">
+            <h2 id="diagnostic-heading">话题生命周期与创作指标</h2>
+            <div id="diagnostic-verdict" class="diagnostic-verdict"></div>
+          </div>
+          <div id="diagnostic-body"></div>
+        </section>
+
         <section class="section-block curve-panel">
           <div class="panel-head chart-head">
             <div>
@@ -92,6 +100,21 @@
           <div id="platform-toggles" class="chart-legend" aria-label="曲线平台筛选"></div>
           <div id="traffic-chart" class="chart-shell"></div>
           <div id="peaks" class="peaks" hidden></div>
+        </section>
+
+        <section class="section-block cluster-panel" aria-labelledby="cluster-heading">
+          <div class="panel-head">
+            <div>
+              <h2 id="cluster-heading">自动清洗子话题与大板块</h2>
+              <p id="cluster-status" role="status">正在读取聚类结果…</p>
+            </div>
+            <div class="toolbar">
+              <label class="cluster-gpu"><input id="cluster-gpu" type="checkbox"> Qwen GPU</label>
+              <button id="cluster-run" class="button primary small" type="button">运行语义聚类</button>
+            </div>
+          </div>
+          <div id="cluster-groups" class="cluster-groups" aria-label="大板块筛选" hidden></div>
+          <div id="cluster-cards" class="cluster-cards"></div>
         </section>
 
         <section id="analysis-panel" class="section-block analysis-panel" aria-label="本机 Agent 深度分析">
@@ -253,8 +276,12 @@
           <h2>采集健康日志</h2>
           <p>最近 50 条采集与写入记录</p>
         </div>
-        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+        <div class="toolbar">
+          <button id="maintenance-run" class="button subtle small" type="button">清理日志与缓存</button>
+          <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+        </div>
       </div>
+      <p id="maintenance-status" class="muted" role="status" hidden></p>
       <div id="run-items" class="run-items"></div>
     </div>
   </dialog>

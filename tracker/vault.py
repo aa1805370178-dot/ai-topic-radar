@@ -75,7 +75,8 @@ def redact_agent_fields(value, redact, field=None):
     if isinstance(value, list):
         return [redact_agent_fields(item, redact, field) for item in value]
     if isinstance(value, str) and field in {
-            "name", "title", "author", "notes", "keywords", "exclude", "url", "work_id", "focus", "auth_status"}:
+            "name", "title", "display_title", "macro_label", "author", "notes",
+            "keywords", "exclude", "url", "work_id", "focus", "auth_status"}:
         result = redact(value)
         return "" if field == "url" and result != value else result
     return value
@@ -203,7 +204,10 @@ class Vault:
                     if key == "cookie":
                         secrets.update(part.partition("=")[2].strip() for part in raw.split(";"))
         terms = {encoded for secret in secrets if secret for encoded in {secret, quote(secret, safe=""), quote_plus(secret)}}
-        pattern = re.compile("|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))) if terms else None
+        # Common short cookie values such as 1 must not match inside unrelated titles or work IDs.
+        alternatives = [re.escape(term) if len(term) >= 6 else rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])"
+                        for term in sorted(terms, key=len, reverse=True)]
+        pattern = re.compile("|".join(alternatives)) if alternatives else None
         return lambda value: pattern.sub("***", value) if pattern else value
 
     def import_browser(self, platform, browser):

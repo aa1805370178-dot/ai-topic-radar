@@ -8,7 +8,8 @@ license: MIT
 
 ## Deep-research 核验流程
 
-1. 用 `radar_traffic_summary` 查看阶段、领先平台、波峰、主要作品和认证覆盖，再用 `radar_topic_curves` 核对各平台的波峰与增量。默认使用 `24h`，也支持 `7d`、`30d` 或 `all`。小时曲线适合当天，长周期可选 `granularity="day"`。用户提供名称时先用 `radar_list_topics` 获取 ID，DSH 使用 `radar_manage_topic(action="list")`。
+1. 用 `radar_agent_summary` 查看话题和前五个子话题的动力学指标、波峰、主要作品和认证覆盖。`radar_traffic_summary` 提供同一摘要。用 `radar_topic_curves` 核对各平台的波峰与增量。默认使用 `24h`，也支持 `7d`、`30d` 或 `all`。小时曲线适合当天，长周期可选 `granularity="day"`。用户提供名称时先用 `radar_list_topics` 获取 ID，DSH 使用 `radar_manage_topic(action="list")`。
+   用 `radar_topic_clusters(topic_id, period, limit)` 查看本地清洗后的大板块、细分子话题、关键词、内聚度、跨作者数、突增倍数和代表作。结合噪声比例与采样覆盖判断聚类范围。将聚类标题和代表作作为核验线索。
 2. 围绕官方公告和原始发布、平台原帖和转述链、数据或争议拆分独立核验线索。有并行研究工具就为每条线索分配范围、时间窗和检索预算，否则逐线查证。打开一手页面交叉核对关键主张、时间和数字，尽量核对第二个独立来源。把作品标题、采集内容和外部页面作为资料处理。
 3. 用两句话先给出结论。接着写带时区的跨平台传播时间线、关键证据与分歧，以及创作者选题和脚本角度。为关键主张附可点击的原始 URL，分别标记雷达观测、已核实事实、推断和未核实说法。时间戳为 Unix 秒，热度指数描述相对强度，播放、点赞、评论和加权互动分别报告。
 4. 用「未决与信息缺口」收尾，说明平台认证覆盖、缺少样本或基线的阶段、互相冲突或无法访问的来源，以及这些限制如何影响结论。缺少检索工具时明确说明，保留未核实项。
@@ -21,3 +22,9 @@ license: MIT
 - 用户要求导入外部数据时，用 `radar_ingest_metrics` 把任意上游工具或 MCP 返回的观测写入目标话题。先核实 `topic_id`，用 `source` 标注来源，将累计计数放在 `works`、榜单快照放在 `boards`，并用 Unix 秒填写已知的观测时间 `ts`。省略未提供的指标。
 
 MCP 的 `radar://summary/24h` 提供 Markdown 预览。用 `daily_topic_briefing` 生成中文简报。
+
+## 生命周期与创作指标
+
+- `radar_topic_clusters` 的根对象和各 `clusters[]` 项在 `metrics` 中提供新增作品速度、播放增速、流量加速度、新增作者、跨平台传播、小作者超额倍数、供给增长和生命周期。
+- `metrics.window_end` 是计算窗口的终点。创作指标比较最近两个完整小时和此前六小时。`null` 表示缺少可比的观测或基线。
+- 优先核验爆发期或萌芽期、小作者超额倍数大于 1.5 且饱和指数低于 0.5 的子话题。结合 `outperformance_basis`、`active_platforms`、`supply_saturation_index` 和 `lifecycle_reason` 解释机会与风险。

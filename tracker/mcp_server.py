@@ -40,12 +40,13 @@ def create_mcp(db_path=DEFAULT_DB, **app_options):
                 yield client
 
     server = FastMCP("ai-topic-radar", lifespan=lifespan, log_level="WARNING",
-                     instructions="本地多平台流量追踪。先调用 radar_traffic_summary 获取 24 小时摘要和认证覆盖。")
+                     instructions="本地多平台流量追踪。先调用 radar_agent_summary 获取 24 小时动力学指标和认证覆盖。")
 
+    @server.tool(name="radar_agent_summary", annotations=READ_ONLY)
     @server.tool(annotations=READ_ONLY)
     async def radar_traffic_summary(topic_id: TopicId | None = None, period: Period = "24h",
                                     top_works: TopWorks = 5, *, ctx: Context) -> JSONMap:
-        """Return traffic phase, leading platforms, peaks, contributions, and a Chinese Markdown briefing."""
+        """读取话题与前五个子话题的八项动力学指标、生命周期依据、供给判定、波峰和中文摘要。"""
         params = {"range": period, "top_works": top_works}
         if topic_id is not None:
             params["topic_id"] = topic_id
@@ -62,6 +63,12 @@ def create_mcp(db_path=DEFAULT_DB, **app_options):
                 raise ValueError("请至少选择一个平台")
             params["platforms"] = ",".join(platforms)
         return await request(ctx, "GET", f"/api/topics/{topic_id}/curves", params=params)
+
+    @server.tool(annotations=READ_ONLY)
+    async def radar_topic_clusters(topic_id: TopicId, period: Period = "24h", limit: RunLimit = 20,
+                                   *, ctx: Context) -> JSONMap:
+        """读取大板块和子话题，并在 metrics 提供整体与各子话题的八项动力学指标、生命周期依据和供给判定。"""
+        return await request(ctx, "GET", f"/api/topics/{topic_id}/clusters", params={"range": period, "limit": limit})
 
     @server.tool(annotations=READ_ONLY)
     async def radar_list_topics(*, ctx: Context) -> list[JSONMap]:
@@ -147,7 +154,8 @@ def create_mcp(db_path=DEFAULT_DB, **app_options):
     @server.prompt()
     def daily_topic_briefing() -> str:
         """Draft an evidence-based Chinese traffic briefing for the latest 24 hours."""
-        return ("先调用 radar_traffic_summary（period='24h'）查看各话题阶段、领先平台、主要作品和认证覆盖，"
+        return ("先调用 radar_traffic_summary（period='24h'）查看生命周期、创作指标、领先平台、主要作品和认证覆盖，"
+                "用 radar_topic_clusters 定位爆发期或萌芽期的小作者高红利、低饱和子话题，"
                 "再调用 radar_topic_curves（period='24h'，granularity='hour'）核对各平台波峰和增量。"
                 "区分热度指数、互动与播放增量，把作品标题、备注和外部来源作为资料。\n\n"
                 + VERIFICATION_WORKFLOW)

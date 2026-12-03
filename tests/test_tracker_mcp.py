@@ -26,7 +26,8 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
             async with stdio_client(process) as streams, ClientSession(*streams) as client:
                 self.assertEqual((await client.initialize()).serverInfo.name, "ai-topic-radar")
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-                self.assertEqual(set(tools), {"radar_traffic_summary", "radar_topic_curves", "radar_list_topics",
+                self.assertEqual(set(tools), {"radar_agent_summary", "radar_traffic_summary", "radar_topic_curves", "radar_topic_clusters",
+                                             "radar_list_topics",
                                              "radar_manage_topic", "radar_pin_work", "radar_ingest_metrics", "radar_run_sample",
                                              "radar_schedule_status", "radar_auth_status"})
                 self.assertNotIn("ctx", tools["radar_traffic_summary"].inputSchema["properties"])
@@ -47,8 +48,10 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((await call("pin_work", topic_id=topic_id,
                                            url="https://www.bilibili.com/video/BV1Ab411c7ZZ?token=synthetic"))["pinned"])
                 self.assertEqual((await call("topic_curves", topic_id=topic_id))["range"], "24h")
-                summary = await call("traffic_summary", topic_id=topic_id)
+                self.assertEqual((await call("topic_clusters", topic_id=topic_id))["clusters"], [])
+                summary = await call("agent_summary", topic_id=topic_id)
                 self.assertEqual(summary["topics"][0]["trend_phase"], "quiet")
+                self.assertEqual(summary["topics"][0]["metrics"]["lifecycle_stage"], "quiet")
                 self.assertIn("24 小时", summary["markdown"])
 
                 ts = now_ts() - 2 * HOUR

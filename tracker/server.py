@@ -18,9 +18,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import PLATFORMS, ROOT, VERSION
 from .adapters import verify_credentials
 from .adapters.base import BoardEntry, MetricPoint, NormalizedWork, clean_text, parse_work_url, work_url
-from .analytics import agent_digest, agent_topic_summary, aggregate_topic, curves, list_works, topic_summary
+from .analytics import (agent_digest, agent_topic_summary, aggregate_topic, curves, lifecycle_fields, list_works,
+                        topic_metrics, topic_summary)
 from .analyzer import MAX_TEMPLATE, AgentConfig, AgentConfigError, AnalysisBusy, Analyzer
-from .db import DEFAULT_DB, Database, now_ts, topic_row
+from .clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine, cluster_view, cluster_works
+from .db import DEFAULT_DB, Database, maintenance_status, now_ts, topic_row
 from .scheduler import Scheduler
 from .vault import FIELDS, BrowserLogin, Vault, VaultError, auth_coverage, redact_agent_fields
 
@@ -110,6 +112,10 @@ class IngestWork(IngestModel):
     title: IngestTitle
     url: IngestURL | SkipJsonSchema[None] = None
     author: str = ""
+    author_id: Annotated[str, StringConstraints(max_length=160)] = ""
+    follower_count: OptionalIngestInt = None
+    description: Annotated[str, StringConstraints(max_length=1200)] = ""
+    tags: Annotated[list[Annotated[str, StringConstraints(max_length=60)]], Field(max_length=20)] = Field(default_factory=list)
     published: IngestInt = 0
     ts: OptionalIngestInt = None
     views: OptionalIngestInt = None
@@ -173,7 +179,10 @@ def normalize_ingest_work(entry, now):
                           url or work_url(entry.platform, quote(key, safe="")),
                           author=clean_text(entry.author), published=entry.published,
                           metrics=MetricPoint(entry.views, entry.likes, entry.comments, entry.shares,
-                                              entry.collects, entry.danmaku))
+                                              entry.collects, entry.danmaku),
+                          description=clean_text(entry.description, 1200),
+                          tags=tuple(tag for raw in entry.tags if (tag := clean_text(raw, 60))),
+                          author_id=clean_text(entry.author_id, 160), follower_count=entry.follower_count)
     return work, now if entry.ts is None else entry.ts, entry.pin
 
 
@@ -218,6 +227,11 @@ class AnalyzeInput(StrictModel):
     provider: str = Field(min_length=1, max_length=32)
     range: Period = "24h"
     focus: AnalysisFocus = ""
+
+
+class ClusterInput(StrictModel):
+    prefer_gpu_qwen: Annotated[bool, Field(strict=True)] = False
+    window_hours: Annotated[int, Field(strict=True, ge=1, le=24 * 365)] = 72
 
 
 def database_fingerprint(path):
@@ -285,7 +299,7 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     def get_topic(topic_id):
-        topic = db.topic(topic_id)
+        topic = db.topic(topic_id) if 0 < topic_id < 2**63 else None
         if topic is None:
             raise HTTPException(404, "话题不存在")
         return topic
@@ -308,6 +322,7 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     @app.get("/api/agent/summary")
     def agent_summary(topic_id: int | None = None, range: Period = "24h",
                       top_works: Annotated[int, Query(ge=0, le=50)] = 5):
+        """话题及子话题生命周期、创作机会和中文摘要。"""
         now = now_ts()
         with db.connect() as conn:
             if topic_id is None:
@@ -398,8 +413,9 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     def overview():
         now = now_ts()
         with db.connect() as conn:
-            topics = [topic | topic_summary(conn, topic, now) for topic in
-                      map(topic_row, conn.execute("SELECT * FROM topics ORDER BY id"))]
+            topics = [topic | topic_summary(conn, topic, now) for topic in map(topic_row, conn.execute("""
+                SELECT t.*,s.clustered_at FROM topics t LEFT JOIN topic_cluster_state s ON s.topic_id=t.id
+                ORDER BY t.id"""))]
             tracked = conn.execute("""SELECT COUNT(*) FROM (SELECT DISTINCT tw.platform,tw.work_id
                 FROM topic_works tw JOIN topics t ON t.id=tw.topic_id
                 JOIN json_each(t.platforms_json) p ON p.value=tw.platform)""").fetchone()[0]
@@ -496,7 +512,61 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         result = db.ingest(topic_id, body.source or "ingest", works, boards, now)
         if result is None:
             raise HTTPException(404, "话题不存在")
+        if works:
+            app.state.scheduler.refresh_clusters(topic_id)
         return result
+
+    @app.get("/api/topics/{topic_id}/metrics")
+    def current_topic_metrics(topic_id: int, range: Period = "24h"):
+        topic = get_topic(topic_id)
+        with db.connect() as conn:
+            metrics = topic_metrics(conn, topic)
+        return {"topic_id": topic_id, "range": range, **lifecycle_fields(metrics)}
+
+    @app.get("/api/topics/{topic_id}/clusters")
+    def topic_clusters(topic_id: int, range: Period = "24h", limit: Annotated[int, Query(ge=1, le=100)] = 20):
+        """大板块、细分子话题及整体话题的八项创作与生命周期指标。"""
+        topic = get_topic(topic_id)
+        with db.connect() as conn:
+            return agent_output(cluster_view(conn, topic, range, limit))
+
+    @app.get("/api/topics/{topic_id}/clusters/{cluster_id}/works")
+    def topic_cluster_works(topic_id: int, cluster_id: int, range: Period = "24h",
+                            limit: Annotated[int, Query(ge=1, le=100)] = 20,
+                            offset: Annotated[int, Query(ge=0, le=2**53 - 1)] = 0):
+        topic = get_topic(topic_id)
+        if not 0 < cluster_id < 2**63:
+            raise HTTPException(404, "子话题不存在")
+        try:
+            with db.connect() as conn:
+                return agent_output(cluster_works(conn, topic, cluster_id, range, limit, offset))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    @app.post("/api/topics/{topic_id}/cluster")
+    def run_clustering(topic_id: int, body: ClusterInput | None = Body(default=None)):
+        get_topic(topic_id)
+        options = body or ClusterInput()
+        try:
+            return agent_output(ZeroCostTopicEngine(db).run(topic_id, **options.model_dump()))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ClusteringBusy as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ClusteringUnavailable as exc:
+            raise HTTPException(503, str(exc)) from None
+
+    @app.post("/api/maintenance")
+    def maintain():
+        stats = db.maintain()
+        if stats is None:
+            raise HTTPException(409, "SQLite 维护正在运行")
+        return {"state": "completed", **stats}
+
+    @app.get("/api/maintenance/status")
+    def get_maintenance_status():
+        with db.connect() as conn:
+            return maintenance_status(conn)
 
     @app.get("/api/topics/{topic_id}/curves")
     def curve(topic_id: int, range: Period = "7d", granularity: Granularity = "hour",

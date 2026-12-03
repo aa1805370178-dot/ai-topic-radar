@@ -17,6 +17,30 @@ AI 热点雷达是面向 Agent 的长期流量分析工具，追踪 B站、微�
 - **定时采样**支持设置话题周期与发现频率，通过仪表盘调度、Windows 计划任务或 macOS / Linux cron 积累数据。
 - **深度分析**以本地采样为线索，调用可选的本机 Agent 核验一手来源，保存报告和历史记录。
 
+## 三阶段工作流
+
+**① 采集 → ② 零成本离线语义清洗聚类 → ③ Agent 深度分析**
+
+采集和外部写入会为话题排队运行本地语义清洗。仪表盘的「自动清洗子话题与大板块」也可手动启动聚类，按大板块筛选子话题，展开成员作品及单作品曲线。子话题用距离质心最近的作品标题和至多 4 个关键词呈现。系统将少于两位已知作者或平均质心相似度低于 0.62 的簇归入噪声，以同模型余弦相似度至少 0.80 的一对一匹配延续子话题 ID。Agent 摘要与分析 Prompt 会自动带入已保存的聚类结果。
+
+CPU 模式默认使用 FastEmbed 的 `BAAI/bge-small-zh-v1.5`，EVoC 提供多层密度聚类，关键词使用 soft-c-TF-IDF。安装此组合无需 PyTorch。已有 PyTorch 的环境可安装 Turftopic，由其提供 soft-c-TF-IDF 计算。
+
+```powershell
+python -m pip install -r requirements-cluster.txt
+python radar_cli.py cluster --topic-id 1
+```
+
+GPU 模式可选 `Qwen/Qwen3-Embedding-0.6B`。先按显卡环境安装 CUDA 版 PyTorch，再安装 GPU 依赖。已有 CUDA 版 PyTorch 时可直接运行下列命令，保留已安装的匹配版本。也可用 `python -m pip install ".[cluster]"` 或 `python -m pip install ".[cluster,gpu]"` 安装项目和对应依赖。
+
+```powershell
+python -m pip install -r requirements-gpu.txt
+python radar_cli.py cluster --topic-id 1 --prefer-gpu-qwen
+```
+
+首次使用会下载公开模型文件，作品文本在本机编码。模型缓存可供之后离线复用，SQLite 按平台、作品及编码模型复用向量。神经编码器不可用时会尝试轻量 TF-IDF，基础安装缺少数值依赖时会显示安装提示。默认使用近 72 小时内有跟踪活动的作品，样本稀疏时使用全部可用作品。子话题趋势按小时使用增量计算，突增倍数比较最近两个完整小时与之前六个小时的每小时平均互动增量。基线为零时，有增量则显示近期每小时增量，无增量则显示 1。
+
+仪表盘运行采集调度期间和系统计划采样会后台检查 SQLite 维护，自动维护每 24 小时最多运行一次。可在「采集日志」中点击「清理日志与缓存」，或执行 `python radar_cli.py maintenance`。默认保留近 30 天且最多 2,000 条采集日志。更早的采样按作品和 UTC 日保留互动峰值，同值保留最新采样。空闲 SQLite 页可供后续写入复用，WAL 在没有读事务阻挡时会截断。
+
 ## 三层安装
 
 | 层级 | 需要准备 | 可用功能 |

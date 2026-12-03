@@ -1,0 +1,7 @@
+# CPU clustering and soft c-TF-IDF without PyTorch.
+# Upstream Turftopic requires PyTorch. It is available in requirements-gpu.txt.
+fastembed>=0.9,<1
+evoc>=0.3.2,<0.4
+jieba>=0.42.1,<0.43
+scikit-learn>=1.7,<2
+numpy>=1.26,<3

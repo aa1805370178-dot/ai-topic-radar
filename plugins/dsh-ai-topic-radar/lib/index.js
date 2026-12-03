@@ -26,6 +26,10 @@ const workObservations = {
       ...ingestFields,
       work_id: { type: 'string', minLength: 1, description: 'Can be omitted with a recognizable work URL.' },
       author: { type: 'string', default: '' },
+      author_id: { type: 'string', maxLength: 160 },
+      follower_count: ingestInteger,
+      description: { type: 'string', maxLength: 1200 },
+      tags: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 60 } },
       published: { ...ingestInteger, default: 0, description: 'Publication time in Unix seconds.' },
       views: ingestInteger, likes: ingestInteger, comments: ingestInteger, shares: ingestInteger,
       collects: ingestInteger, danmaku: ingestInteger,
@@ -151,7 +155,10 @@ export function apply(ctx, rawConfig = {}) {
   const period = { ...options(periods), default: config.defaultRange }
   const output = {
     schema: { type: 'object', additionalProperties: true },
-    render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    render: (_args, value) => [
+      ...(typeof value?.markdown === 'string' ? [{ type: 'text', text: value.markdown }] : []),
+      { type: 'text', text: JSON.stringify(value) },
+    ],
   }
   function register(name, description, properties, required, handler, schema = {}) {
     ctx.tools.register({
@@ -161,10 +168,12 @@ export function apply(ctx, rawConfig = {}) {
       execute: async (args, exec) => handler(args ?? {}, exec?.signal),
     })
   }
-  register('radar_traffic_summary', 'Read traffic phases, peaks, contributions, and a Chinese Markdown briefing.',
-    { topic_id: topicId, period, top_works: { type: 'integer', minimum: 0, maximum: 50, default: 5 } }, [],
-    (args, signal) => request('/api/agent/summary', { signal,
-      query: { topic_id: args.topic_id, range: args.period ?? config.defaultRange, top_works: args.top_works ?? 5 } }))
+  for (const name of ['radar_traffic_summary', 'radar_agent_summary']) {
+    register(name, '读取话题与前五个子话题的八项动力学指标、生命周期依据、供给判定、波峰和中文摘要。',
+      { topic_id: topicId, period, top_works: { type: 'integer', minimum: 0, maximum: 50, default: 5 } }, [],
+      (args, signal) => request('/api/agent/summary', { signal,
+        query: { topic_id: args.topic_id, range: args.period ?? config.defaultRange, top_works: args.top_works ?? 5 } }))
+  }
 
   register('radar_topic_curves', 'Read a topic’s measured time series. Timestamps are Unix seconds.',
     { topic_id: topicId, period, granularity: options(['raw', 'hour', 'day']), metric: options(metrics),
@@ -172,6 +181,11 @@ export function apply(ctx, rawConfig = {}) {
     (args, signal) => request(`${topicPath(args.topic_id)}/curves`, { signal,
       query: { range: args.period ?? config.defaultRange, granularity: args.granularity ?? 'hour',
         metric: args.metric ?? 'normalized_index', platforms: args.platforms?.join(',') } }))
+
+  register('radar_topic_clusters', '读取子话题与大板块。在 metrics 查看整体和各子话题的八项动力学指标、生命周期依据及供给判定。',
+    { topic_id: topicId, period, limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 } }, ['topic_id'],
+    (args, signal) => request(topicPath(args.topic_id) + '/clusters', { signal,
+      query: { range: args.period ?? config.defaultRange, limit: args.limit ?? 20 } }))
 
   const topicFields = {
     name: { type: 'string', minLength: 1, maxLength: 120 },

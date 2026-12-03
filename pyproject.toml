@@ -11,6 +11,16 @@ requires-python = ">=3.11"
 license = "MIT"
 dynamic = ["dependencies"]
 
+[project.optional-dependencies]
+cluster = [
+    "fastembed>=0.9,<1",
+    "evoc>=0.3.2,<0.4",
+    "jieba>=0.42.1,<0.43",
+    "scikit-learn>=1.7,<2",
+    "numpy>=1.26,<3",
+]
+gpu = ["torch>=2.6,<3", "sentence-transformers>=5.1,<6", "turftopic>=0.28,<0.29"]
+
 [project.scripts]
 radar-cli = "radar_cli:main"
 radar-mcp = "tracker.mcp_server:main"

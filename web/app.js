@@ -76,7 +76,7 @@ function sparkline(points) {
         [index * width / Math.max(1, points.length - 1), height - 3 - value / max * (height - 6)]);
     const graphic = svgElement("svg", {viewBox: `0 0 ${width} ${height}`, class: "sparkline", "aria-hidden": "true", preserveAspectRatio: "none"});
     graphic.append(svgElement("polyline", {points: coordinates.map((xy) => xy.join(",")).join(" "),
-        stroke: "#f59e0b", "stroke-width": 1.6, fill: "none", "vector-effect": "non-scaling-stroke"}));
+        stroke: "#79a3f5", "stroke-width": 1.6, fill: "none", "vector-effect": "non-scaling-stroke"}));
     return graphic;
 }
 
@@ -263,7 +263,7 @@ function chart(container, series, options = {}) {
     }
     const lookup = new Map();
     for (const [key, points] of retained) {
-        const color = colors[key] || "#f59e0b";
+        const color = colors[key] || "#5b8def";
         lookup.set(key, new Map(points.map(({ts, value}) => [ts, value])));
         let previous = null, path = "";
         const step = widthSeconds >= 3600 ? widthSeconds * 3 : Infinity;
@@ -282,7 +282,7 @@ function chart(container, series, options = {}) {
             graphic.append(svgElement("circle", {cx: x(point.ts), cy: y(point.value), r: points.length > 100 ? 1.8 : 2.6, fill: color}));
         }
     }
-    const cursor = svgElement("line", {y1: y0, y2: y1, stroke: "#f59e0b", "stroke-dasharray": "4 4", visibility: "hidden"});
+    const cursor = svgElement("line", {y1: y0, y2: y1, stroke: "#93b4f5", "stroke-dasharray": "4 4", visibility: "hidden"});
     const dots = svgElement("g");
     graphic.append(cursor, dots);
     const tooltip = el("div", null, "chart-tooltip");
@@ -304,7 +304,7 @@ function chart(container, series, options = {}) {
             const line = el("div");
             line.append(name, el("strong", rank && value ? `第 ${value} 名` : fmt(value)));
             tooltip.append(line);
-            if (value != null) dots.append(svgElement("circle", {cx: x(ts), cy: y(value), r: 4.5, fill: colors[key] || "#f59e0b", stroke: "#0b0e11", "stroke-width": 1.6}));
+            if (value != null) dots.append(svgElement("circle", {cx: x(ts), cy: y(value), r: 4.5, fill: colors[key] || "#5b8def", stroke: "#0c0f14", "stroke-width": 1.6}));
         }
         tooltip.hidden = !withTooltip;
         tooltip.style.left = `${Math.max(0, Math.min(x(ts) + 12, w - tooltip.offsetWidth))}px`;

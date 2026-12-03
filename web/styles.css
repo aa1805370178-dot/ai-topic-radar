@@ -1,20 +1,20 @@
 :root {
   color-scheme: dark;
-  --bg: #0b0e11;
-  --surface: #11151b;
-  --surface-raised: #171c24;
-  --surface-hover: #1c232d;
-  --line: #232b36;
-  --line-strong: #344050;
-  --text: #f2f0ea;
-  --muted: #98a2ad;
-  --accent: #f59e0b;
-  --accent-hover: #fbbf24;
-  --accent-ink: #141008;
-  --accent-soft: rgba(245, 158, 11, 0.12);
+  --bg: #0c0f14;
+  --surface: #121720;
+  --surface-raised: #19202c;
+  --surface-hover: #212a39;
+  --line: #263041;
+  --line-strong: #37455c;
+  --text: #eef2f8;
+  --muted: #98a6bb;
+  --accent: #5b8def;
+  --accent-hover: #79a3f5;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(91, 141, 239, 0.14);
   --good: #34d399;
-  --warning: #fbbf24;
-  --bad: #fb7185;
+  --warning: #e5b84b;
+  --bad: #f87171;
   --text-heading: 18px;
   --text-body: 14px;
   --text-sm: 13px;
@@ -175,7 +175,7 @@ input::placeholder, textarea::placeholder { color: #6e7885; }
   padding: 6px;
   border-radius: 6px;
   background: var(--accent-soft);
-  border: 1px solid rgba(245, 158, 11, 0.32);
+  border: 1px solid rgba(91, 141, 239, 0.36);
 }
 .brand-mark i {
   background: var(--accent);
@@ -513,7 +513,7 @@ main {
   padding: 10px 12px;
   border-radius: 6px;
   background: var(--accent-soft);
-  border: 1px solid rgba(245, 158, 11, 0.3);
+  border: 1px solid rgba(91, 141, 239, 0.34);
   color: var(--text);
   font-size: var(--text-sm);
 }

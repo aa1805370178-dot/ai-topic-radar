@@ -19,23 +19,29 @@ AI 热点雷达是面向 Agent 的长期流量分析工具，追踪 B站、微�
 
 ## 三阶段工作流
 
-**① 采集 → ② 零成本离线语义清洗聚类 → ③ Agent 深度分析**
+**① 多平台采集 → ② 本地零成本语义清洗聚类 + 8 项算法动力学指标 → ③ 通用 Agent 接入分析**
 
-采集和外部写入会为话题排队运行本地语义清洗。仪表盘的「自动清洗子话题与大板块」也可手动启动聚类，按大板块筛选子话题，展开成员作品及单作品曲线。子话题用距离质心最近的作品标题和至多 4 个关键词呈现。系统将少于两位已知作者或平均质心相似度低于 0.62 的簇归入噪声，以同模型余弦相似度至少 0.80 的一对一匹配延续子话题 ID。Agent 摘要与分析 Prompt 会自动带入已保存的聚类结果。
+1. **多平台采集**　把 B站、微博、抖音和小红书的观测写入本地 SQLite，也可接收外部采集工具提供的观测。
+2. **本地语义聚类与动力学**　有 CUDA 和 `sentence-transformers` 时自动优先使用 `Qwen/Qwen3-Embedding-0.6B`（GPU FP16）。无 CUDA 时自动使用 `BAAI/bge-small-zh-v1.5`（CPU），无需处理 GPU 提示。整体话题和子话题均提供新增作品速度、播放增速、流量加速度、新增作者、跨平台传播、小作者超额倍数、供给增长和生命周期。
+3. **通用 Agent 接入分析**　把已保存的聚类、八项指标、代表作和采样覆盖交给 Agent，核验一手来源并生成带证据的报告。可通过 MCP、CLI、REST 或仪表盘的「复制分析 Prompt」接入。
 
-CPU 模式默认使用 FastEmbed 的 `BAAI/bge-small-zh-v1.5`，EVoC 提供多层密度聚类，关键词使用 soft-c-TF-IDF。安装此组合无需 PyTorch。已有 PyTorch 的环境可安装 Turftopic，由其提供 soft-c-TF-IDF 计算。
+采集和外部写入会为话题排队运行本地语义清洗。仪表盘的「自动清洗子话题与大板块」也可手动启动聚类，显示实际使用的模型，并支持按大板块筛选、展开代表作及单作品曲线。「优先使用 Qwen GPU」默认按本机可用性勾选，手动切换会应用于后续手动运行。
+
+子话题用距离质心最近的作品标题和至多 4 个关键词呈现。系统将少于两位已知作者或平均质心相似度低于 0.62 的簇归入噪声，以同模型余弦相似度至少 0.80 的一对一匹配延续子话题 ID。EVoC 提供多层密度聚类，关键词使用 soft-c-TF-IDF。CPU 模式由 FastEmbed 编码，无需 PyTorch。已有 PyTorch 的环境可安装 Turftopic，由其提供 soft-c-TF-IDF 计算。
 
 ```powershell
 python -m pip install -r requirements-cluster.txt
 python radar_cli.py cluster --topic-id 1
 ```
 
-GPU 模式可选 `Qwen/Qwen3-Embedding-0.6B`。先按显卡环境安装 CUDA 版 PyTorch，再安装 GPU 依赖。已有 CUDA 版 PyTorch 时可直接运行下列命令，保留已安装的匹配版本。也可用 `python -m pip install ".[cluster]"` 或 `python -m pip install ".[cluster,gpu]"` 安装项目和对应依赖。
+启用 GPU 自动探测前，先按显卡环境安装 CUDA 版 PyTorch，再安装 GPU 依赖。已有 CUDA 版 PyTorch 时可直接运行下列命令。也可用 `python -m pip install ".[cluster]"` 或 `python -m pip install ".[cluster,gpu]"` 安装项目和对应依赖。
 
 ```powershell
 python -m pip install -r requirements-gpu.txt
-python radar_cli.py cluster --topic-id 1 --prefer-gpu-qwen
+python radar_cli.py cluster --topic-id 1
 ```
+
+默认命令会自动选择模型。`--gpu` 显式优先尝试 Qwen，加载失败时给出提示并回退；`--cpu` 强制使用 CPU。CLI 的 JSON 和终端摘要都会显示实际模型。
 
 首次使用会下载公开模型文件，作品文本在本机编码。模型缓存可供之后离线复用，SQLite 按平台、作品及编码模型复用向量。神经编码器不可用时会尝试轻量 TF-IDF，基础安装缺少数值依赖时会显示安装提示。默认使用近 72 小时内有跟踪活动的作品，样本稀疏时使用全部可用作品。子话题趋势按小时使用增量计算，突增倍数比较最近两个完整小时与之前六个小时的每小时平均互动增量。基线为零时，有增量则显示近期每小时增量，无增量则显示 1。
 
@@ -89,7 +95,18 @@ Windows 任务名为 `Lux-AI-Topic-Radar-Tracker`，在当前用户已登录时�
 
 在「自定义命令」中可以覆盖内置参数，也可以填写自定义 CLI。模板通过 UTF-8 stdin 接收提示词，通过 stdout 返回 Markdown。配置存放在本机 `data/agent_cli.json`，留空覆盖项即可恢复默认参数。没有可用 CLI 时，点击「复制分析 Prompt」，粘贴到常用的 Agent 或聊天工具即可继续核验。
 
-## L3 接入 Agent 生态
+## ③ 通用 Agent 接入分析（Universal Agent Connection）
+
+Claude Code、OpenAI Codex、Antigravity、OpenClaw、DeepSeek Harness（DSH）、Gemini CLI、自定义 CLI 和其他 MCP 客户端可按自身支持的方式接入同一个雷达。网页 AI 可以直接使用仪表盘生成的分析 Prompt。
+
+| 接入方式 | 快速开始 |
+| --- | --- |
+| MCP（stdio） | 配置客户端运行 `python -m tracker.mcp_server`。先调用 `radar_agent_summary(topic_id=1, period="24h")` 读整体摘要，再调用 `radar_topic_clusters(topic_id=1, period="24h", limit=5)` 读细分子话题和指标。 |
+| CLI | 在项目目录运行 `python radar_cli.py agent-summary --topic-id 1 --range 24h` 和 `python radar_cli.py metrics --topic-id 1`。需要刷新聚类时运行 `python radar_cli.py cluster --topic-id 1`。输出为 JSON，Agent 可直接读取。 |
+| REST API | 启动仪表盘后，以 `http://127.0.0.1:8765` 为基址，读取 `GET /api/agent/summary?topic_id=1&range=24h`、`GET /api/topics/1/metrics` 和 `GET /api/topics/1/clusters?range=24h&limit=5`。将 `1` 换成目标话题 ID。 |
+| 本机 Agent / 网页 AI | 在「本机 Agent 深度分析」选择已登录的 CLI，点击「深度分析」。也可点击「复制分析 Prompt」，粘贴到网页 AI 或任意聊天工具。Prompt 已包含聚类、指标、代表作和核验要求。 |
+
+`clusters` 返回的 `model_name` 是最近一次聚类实际使用的模型，`gpu_available` 表示当前主机是否具备 Qwen GPU 的运行条件。话题和子话题的 `metrics` 以 `window_end` 为终点，比较最近两个完整小时和此前六小时。缺少可比观测或基线时，相关值为 `null`。
 
 | 客户端 | 快速开始 |
 | --- | --- |
@@ -97,11 +114,18 @@ Windows 任务名为 `Lux-AI-Topic-Radar-Tracker`，在当前用户已登录时�
 | Codex CLI | 在 `config.toml` 添加 `[mcp_servers.ai-topic-radar]`，指向虚拟环境的 Python |
 | Antigravity | 在 MCP 管理中添加 stdio 服务，或安装预打包插件 |
 | DeepSeek Harness | 使用 Node.js 22.5+，运行 `dsh plugin --profile web add <插件目录的绝对路径>` |
+| OpenClaw / Gemini CLI / 其他 Agent | 在支持 stdio 的客户端配置 MCP；也可让 Agent 执行上述 CLI 命令或请求本机 REST API |
 | WorkBuddy / CodeBuddy | 在桌面端添加自定义 MCP 连接器，或运行 `codebuddy --mcp-config .mcp.json` |
 
-[MCP 与插件接入指南](docs/AGENT_SETUP.md)提供可复制的配置、技能安装和 DSH 自动启动示例。接入后可以询问「汇报过去 24 小时的领先平台、主要波峰和贡献作品，并说明哪些平台采样受限」。
+可复制的 MCP 配置、技能安装和 DSH 自动启动示例见 [MCP 与插件接入指南](docs/AGENT_SETUP.md)。
 
-本地 API 提供 `GET /ping`、`GET /api/agent/summary?range=24h` 和 `GET /api/schedule`。MCP 使用 stdio，可直接运行 `python -m tracker.mcp_server` 或 `radar-cli mcp`。原生 DSH 插件通过本地 HTTP 面板调用同一 API。
+可用 `GET /ping` 检查服务，或用 `GET /api/schedule` 查看采样状态。安装项目后也可用 `radar-cli mcp` 启动 stdio 服务。原生 DSH 插件通过本地 HTTP 调用同一 API。
+
+### 录屏演示
+
+1. 打开已有连续采样的话题，选「近 24 小时」，展示各平台曲线、主要波峰和贡献作品。
+2. 展开「自动清洗子话题与大板块」，展示状态栏中的模型名称，选一个子话题查看代表作、生命周期和小作者超额倍数。
+3. 点击「复制分析 Prompt」并粘贴到网页 AI，或在 MCP 客户端调用上面的两个工具。可以提问「用近 24 小时的波峰、子话题和代表作解释热度从哪里来。给出一个可拍的选题，附一手链接，并说明哪些平台采样受限。」
 
 ## 架构理念：采集与分析解耦（BYOD / 标准写入接口）
 

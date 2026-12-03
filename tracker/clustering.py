@@ -7,6 +7,7 @@ import re
 import uuid
 from collections import Counter, defaultdict
 from functools import lru_cache
+from importlib.util import find_spec
 
 from .adapters.base import valid_id, work_url
 from .analytics import bucket_at, empty_bucket, lifecycle_fields, normalized_index, range_start, work_buckets
@@ -33,6 +34,18 @@ class ClusteringBusy(RuntimeError):
 
 class ClusteringUnavailable(RuntimeError):
     pass
+
+
+def qwen_gpu_available() -> bool:
+    """Check the local GPU prerequisites without importing the encoder or loading weights."""
+    try:
+        if find_spec("sentence_transformers") is None:
+            return False
+        import torch
+
+        return torch.cuda.is_available()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return False
 
 
 def clean_display_title(title):
@@ -187,8 +200,12 @@ class ZeroCostTopicEngine:
                 raise ClusteringUnavailable("CUDA 不可用")
             model = None
             try:
-                model = SentenceTransformer(GPU_MODEL, device="cuda", model_kwargs={"torch_dtype": torch.float16},
-                                            trust_remote_code=False)
+                try:
+                    model = SentenceTransformer(GPU_MODEL, device="cuda", model_kwargs={"dtype": torch.float16},
+                                                trust_remote_code=False)
+                except TypeError:
+                    model = SentenceTransformer(GPU_MODEL, device="cuda",
+                                                model_kwargs={"torch_dtype": torch.float16}, trust_remote_code=False)
                 model.max_seq_length = 512
                 return model.encode(texts, prompt=QWEN_PREFIX, batch_size=8, normalize_embeddings=True,
                                     show_progress_bar=False, convert_to_numpy=True)
@@ -329,7 +346,7 @@ class ZeroCostTopicEngine:
                             (now_ts() + HOUR, token)).rowcount:
             raise ClusteringBusy("语义聚类运行状态已变更，请重试")
 
-    def run(self, topic_id, *, prefer_gpu_qwen=False, window_hours=72, now=None):
+    def run(self, topic_id, *, prefer_gpu_qwen=None, window_hours=72, now=None):
         if window_hours < 1:
             raise ValueError("聚类窗口必须至少为 1 小时")
         topic = self.db.topic(topic_id)
@@ -366,11 +383,13 @@ class ZeroCostTopicEngine:
         guidance, groups, cached, computed = [], [], 0, 0
         model_name, engine = "", ""
         if len(recent) >= self.min_cluster_size:
+            if prefer_gpu is None:
+                prefer_gpu = qwen_gpu_available()
             models = (GPU_MODEL, CPU_MODEL, LEXICAL_MODEL) if prefer_gpu else (CPU_MODEL, LEXICAL_MODEL)
             for model_name in models:
                 try:
                     vectors, records, computed = self._embeddings(recent, model_name, token, now)
-                except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
                     if isinstance(exc, ClusteringBusy) or model_name == LEXICAL_MODEL:
                         raise
                     logger.info("Local encoder %s unavailable (%s)", model_name, type(exc).__name__)
@@ -524,6 +543,7 @@ def cluster_view(conn, topic, period, limit, now=None, *, include_series=True, d
     if dynamics is None:
         dynamics = TopicDynamics(conn, topic, now)
     result = {"topic_id": topic_id, "range": period, "engine": None, "model_name": None,
+              "gpu_available": qwen_gpu_available(),
               "noise_count": 0, "total_works": 0, "noise_ratio": 0.0, "cluster_count": 0,
               "macro_groups": [], "clusters": clusters, **lifecycle_fields(dynamics.metrics())}
     if state is None:

@@ -13,8 +13,8 @@ from contextlib import suppress
 from pathlib import Path
 from threading import BoundedSemaphore, Event, Thread
 
-from . import ROOT
-from .analytics import agent_topic_summary, creator_metrics_line, lifecycle_fields, markdown_text
+from . import PLATFORMS, ROOT
+from .analytics import agent_digest, agent_topic_summary, creator_metrics_line, lifecycle_fields, markdown_text
 from .clustering import cluster_view
 from .db import now_ts, topic_row
 from .vault import ENV, VaultError, auth_coverage, redact_agent_fields
@@ -187,6 +187,24 @@ def vault_redactor(vault):
         return vault.redactor()
     except VaultError:
         return lambda value: "***" if value else ""
+
+
+def build_agent_summary(db, vault, topic_id, period, top_works):
+    now = now_ts()
+    with db.connect() as conn:
+        if topic_id is None:
+            topics = list(map(topic_row, conn.execute("SELECT * FROM topics ORDER BY id")))
+        else:
+            topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+            if topic is None:
+                raise LookupError("话题不存在")
+            topics = [topic]
+        summaries = [agent_topic_summary(conn, topic, period, top_works, now) for topic in topics]
+        summaries = redact_agent_fields(summaries, vault_redactor(vault))
+    selected = {name for topic in topics for name in topic["platforms"]}
+    auth, warnings = auth_coverage(vault, [name for name in PLATFORMS if name in selected])
+    return {"range": period, "generated_at": now, "topics": summaries, "auth": auth,
+            "auth_warnings": warnings, "markdown": agent_digest(period, summaries, warnings)}
 
 
 def build_analysis_prompt(conn, topic_id, period="24h", focus="", *, vault=None, redact=None):

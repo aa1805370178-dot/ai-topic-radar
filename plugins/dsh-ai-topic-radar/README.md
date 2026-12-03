@@ -4,6 +4,12 @@
 
 原生 DSH 插件，用于查询本地雷达的流量摘要、平台曲线、采样队列和认证覆盖，也可写入外部观测。需要 Node.js 22.5+、DSH 0.2.0-rc.2+ 和已安装的 AI 热点雷达。
 
+**① 多平台采集 → ② 本地零成本语义清洗聚类 + 8 项算法动力学指标 → ③ 通用 Agent 接入分析**
+
+雷达把 B站、微博、抖音、小红书和外部观测写入本地 SQLite。有 CUDA 和 `sentence-transformers` 时自动优先使用 `Qwen/Qwen3-Embedding-0.6B`（GPU FP16），无 CUDA 时自动回退到 `BAAI/bge-small-zh-v1.5`（CPU）。DSH 可读取聚类、代表作和八项指标，供 Agent 核验一手来源。
+
+## 安装 DSH 插件
+
 在雷达项目根目录运行以下命令。
 
 ```bash
@@ -13,7 +19,7 @@ dsh --profile web
 
 PowerShell 可用 `dsh plugin --profile web add (Resolve-Path '.\plugins\dsh-ai-topic-radar').Path`。如果你使用其他 profile，请把 `web` 改成对应的名称。
 
-启动本机仪表盘后，可以询问「汇报近 24 小时的 AI 话题流量，说明平台覆盖与主要作品」。插件通过 `/ping` 检查服务，默认调用 `http://127.0.0.1:8765`。
+启动本机仪表盘后，可在 DSH 询问「先读近 24 小时的话题摘要和子话题，找出一个有代表作支撑的创作机会，附原始链接并说明平台覆盖」。插件通过 `/ping` 检查服务，默认调用 `http://127.0.0.1:8765`。
 
 使用 `$DSH_HOME/profiles/web/cordis.patch.yml` 可以修改周期或启用自动启动。
 
@@ -32,7 +38,18 @@ PowerShell 可用 `dsh plugin --profile web add (Resolve-Path '.\plugins\dsh-ai-
 
 请替换为实际项目路径。Windows 的解释器路径使用 `.venv/Scripts/python.exe`。还可以把 `startCommand` 写成由系统 shell 执行的字符串。并发工具请求共享同一次启动。插件只接受本机回环 HTTP 地址，通过面板管理平台凭证。
 
-`radar_traffic_summary` 和 `radar_agent_summary` 返回话题和前五个子话题的生命周期、创作指标和中文摘要。`radar_topic_clusters(topic_id, period, limit)` 在根对象和各 `clusters[]` 项的 `metrics` 中提供八项指标，并附大板块、内聚度及代表作。指标以 `metrics.window_end` 为窗口终点，对比最近两个完整小时和此前六小时。小作者倍数的口径见 `outperformance_basis`。缺少观测或基线的指标为 `null`。
+## 通用 Agent 接入分析（Universal Agent Connection）
+
+DSH 可直接调用插件工具。Claude Code、OpenAI Codex、Antigravity、OpenClaw、Gemini CLI、自定义 CLI 和其他 MCP 客户端也可按支持的通道读取同一个雷达。以下以话题 ID `1` 为例。
+
+| 通道 | 演示入口 |
+| --- | --- |
+| 原生 DSH / MCP | 调用 `radar_agent_summary(topic_id=1, period="24h")`，再用 `radar_topic_clusters(topic_id=1, period="24h", limit=5)` 展开子话题。独立 MCP 客户端以 stdio 运行 `python -m tracker.mcp_server`。 |
+| CLI | 在项目根目录执行 `python radar_cli.py agent-summary --topic-id 1` 和 `python radar_cli.py metrics --topic-id 1`。需要刷新时运行 `python radar_cli.py cluster --topic-id 1`，终端会显示实际模型。 |
+| REST | 仪表盘运行时，访问 `GET /api/agent/summary?topic_id=1&range=24h`、`GET /api/topics/1/metrics` 和 `GET /api/topics/1/clusters?range=24h&limit=5`。基址为 `http://127.0.0.1:8765`。 |
+| 网页 AI | 在仪表盘选话题，点击「复制分析 Prompt」并粘贴到网页 AI，即可沿用聚类、指标、代表作和核验要求。 |
+
+`radar_traffic_summary` 和 `radar_agent_summary` 返回话题和前五个子话题的生命周期、创作指标和中文摘要。`radar_topic_clusters` 在根对象和各 `clusters[]` 项的 `metrics` 中提供八项指标，并附大板块、内聚度及代表作。指标以 `metrics.window_end` 为窗口终点，对比最近两个完整小时和此前六小时。小作者倍数的口径见 `outperformance_basis`。缺少观测或基线的指标为 `null`。
 
 其他工具包括 `radar_topic_curves`、`radar_manage_topic`、`radar_ingest_metrics`、`radar_run_sample`、`radar_schedule_status` 和 `radar_auth_status`。设置详情见 [Agent 接入指南](../../docs/AGENT_SETUP.md)。
 

@@ -14,7 +14,7 @@ from itertools import zip_longest
 from .adapters import get_adapter
 from .adapters.public_boards import fetch_public_boards
 from .analytics import aggregate_topic, matches, topic_max_gap
-from .clustering import GPU_MODEL, ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
+from .clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
 from .db import DAY, HOUR, now_ts
 from .vault import VaultError
 
@@ -158,7 +158,7 @@ class Scheduler:
                 state = conn.execute("SELECT * FROM topic_cluster_state WHERE topic_id=?", (topic_id,)).fetchone()
                 works = conn.execute("SELECT COUNT(*) FROM topic_works WHERE topic_id=?", (topic_id,)).fetchone()[0]
             if works >= engine.min_cluster_size and (state is None or state["clustered_at"] + HOUR <= now_ts()):
-                engine.run(topic_id, prefer_gpu_qwen=bool(state and state["model_name"] == GPU_MODEL),
+                engine.run(topic_id, prefer_gpu_qwen=None,
                            window_hours=state["window_hours"] if state else 72)
         except (ClusteringBusy, ClusteringUnavailable, LookupError):
             pass

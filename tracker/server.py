@@ -18,13 +18,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import PLATFORMS, ROOT, VERSION
 from .adapters import verify_credentials
 from .adapters.base import BoardEntry, MetricPoint, NormalizedWork, clean_text, parse_work_url, work_url
-from .analytics import (agent_digest, agent_topic_summary, aggregate_topic, curves, lifecycle_fields, list_works,
-                        topic_metrics, topic_summary)
-from .analyzer import MAX_TEMPLATE, AgentConfig, AgentConfigError, AnalysisBusy, Analyzer
-from .clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine, cluster_view, cluster_works
+from .analytics import aggregate_topic, curves, lifecycle_fields, list_works, topic_metrics, topic_summary
+from .analyzer import (MAX_TEMPLATE, AgentConfig, AgentConfigError, AnalysisBusy, Analyzer, build_agent_summary,
+                       vault_redactor)
+from .clustering import (ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine, cluster_view, cluster_works,
+                         qwen_gpu_available)
 from .db import DEFAULT_DB, Database, maintenance_status, now_ts, topic_row
 from .scheduler import Scheduler
-from .vault import FIELDS, BrowserLogin, Vault, VaultError, auth_coverage, redact_agent_fields
+from .vault import FIELDS, BrowserLogin, Vault, VaultError, redact_agent_fields
 
 Platform = Literal["B站", "微博", "抖音", "小红书"]
 AuthPlatform = Literal["B站", "微博", "抖音", "小红书", "tikhub"]
@@ -230,7 +231,7 @@ class AnalyzeInput(StrictModel):
 
 
 class ClusterInput(StrictModel):
-    prefer_gpu_qwen: Annotated[bool, Field(strict=True)] = False
+    prefer_gpu_qwen: Annotated[bool, Field(strict=True)] | None = None
     window_hours: Annotated[int, Field(strict=True, ge=1, le=24 * 365)] = 72
 
 
@@ -253,6 +254,8 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     @asynccontextmanager
     async def lifespan(app):
         db.initialize()
+        # Initialize the optional native CUDA runtime before it is needed by a request worker.
+        qwen_gpu_available()
         app.state.scheduler = Scheduler(db, vault, browser, **scheduler_options)
         app.state.analyzer = Analyzer(db, vault, agent_config)
         if autostart:
@@ -309,11 +312,7 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         return {"platforms": {name: status[name] for name in PLATFORMS}, "tikhub": status["tikhub"]}
 
     def agent_output(value):
-        try:
-            redact = vault.redactor()
-        except VaultError:
-            redact = lambda value: "***" if value else ""
-        return redact_agent_fields(value, redact)
+        return redact_agent_fields(value, vault_redactor(vault))
 
     @app.get("/ping")
     def ping():
@@ -323,20 +322,10 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     def agent_summary(topic_id: int | None = None, range: Period = "24h",
                       top_works: Annotated[int, Query(ge=0, le=50)] = 5):
         """话题及子话题生命周期、创作机会和中文摘要。"""
-        now = now_ts()
-        with db.connect() as conn:
-            if topic_id is None:
-                topics = list(map(topic_row, conn.execute("SELECT * FROM topics ORDER BY id")))
-            else:
-                topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
-                if topic is None:
-                    raise HTTPException(404, "话题不存在")
-                topics = [topic]
-            summaries = agent_output([agent_topic_summary(conn, topic, range, top_works, now) for topic in topics])
-        selected = {name for topic in topics for name in topic["platforms"]}
-        auth, warnings = auth_coverage(vault, [name for name in PLATFORMS if name in selected])
-        return {"range": range, "generated_at": now, "topics": summaries, "auth": auth,
-                "auth_warnings": warnings, "markdown": agent_digest(range, summaries, warnings)}
+        try:
+            return build_agent_summary(db, vault, topic_id, range, top_works)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
 
     @app.get("/api/agent/providers")
     def agent_providers():

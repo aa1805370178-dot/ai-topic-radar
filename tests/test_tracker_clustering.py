@@ -12,7 +12,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from tracker.adapters.base import MetricPoint, NormalizedWork
 from tracker.clustering import (CPU_MODEL, GPU_MODEL, LEXICAL_MODEL, QWEN_PREFIX, ZeroCostTopicEngine,
                                 align_centroids, clean_display_title, cluster_view, cohesive_groups, lexical_vectors,
-                                unit_vectors, zh_hashtag_tokenizer)
+                                qwen_gpu_available, unit_vectors, zh_hashtag_tokenizer)
 from tracker.db import DAY, HOUR, Database, maintenance_status, now_ts
 from tracker.mcp_server import create_mcp
 from tracker.server import create_app
@@ -32,6 +32,20 @@ except ImportError:
 
 
 class TextTests(unittest.TestCase):
+    def test_qwen_probe_checks_cuda_and_package_without_importing_encoder(self):
+        torch = Mock()
+        with (patch.dict("sys.modules", {"torch": torch, "sentence_transformers": None}),
+              patch("tracker.clustering.find_spec") as find_spec):
+            find_spec.return_value = None
+            self.assertFalse(qwen_gpu_available())
+            torch.cuda.is_available.assert_not_called()
+            find_spec.return_value = object()
+            torch.cuda.is_available.return_value = False
+            self.assertFalse(qwen_gpu_available())
+            torch.cuda.is_available.return_value = True
+            self.assertTrue(qwen_gpu_available())
+            find_spec.assert_called_with("sentence_transformers")
+
     def test_title_cleaning_and_truncation(self):
         self.assertEqual(clean_display_title("  #AI[话题]#国产芯片推理  #DeepSeek "), "国产芯片推理")
         self.assertEqual(clean_display_title("很长的作品标题" * 5), ("很长的作品标题" * 5)[:25] + "…")
@@ -80,6 +94,8 @@ class GateTests(unittest.TestCase):
         with patch.dict("sys.modules", {"torch": torch, "sentence_transformers": sentence_transformers}):
             engine = ZeroCostTopicEngine(None)
             engine._encode(GPU_MODEL, ["甲", "乙"])
+            self.assertEqual(sentence_transformers.SentenceTransformer.call_args.kwargs["model_kwargs"],
+                             {"dtype": torch.float16})
             self.assertEqual(model.encode.call_args.kwargs["prompt"], QWEN_PREFIX)
             self.assertTrue(model.encode.call_args.kwargs["normalize_embeddings"])
             torch.cuda.empty_cache.assert_called_once()
@@ -87,6 +103,20 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 engine._encode(GPU_MODEL, ["甲"])
             self.assertEqual(torch.cuda.empty_cache.call_count, 2)
+
+    def test_gpu_uses_legacy_dtype_when_constructor_rejects_dtype(self):
+        torch = Mock()
+        torch.cuda.is_available.return_value = True
+        sentence_transformers = Mock()
+        model = Mock()
+        sentence_transformers.SentenceTransformer.side_effect = [TypeError("unexpected keyword dtype"), model]
+        with patch.dict("sys.modules", {"torch": torch, "sentence_transformers": sentence_transformers}):
+            ZeroCostTopicEngine(None)._encode(GPU_MODEL, ["甲"])
+        self.assertEqual([call.kwargs["model_kwargs"]
+                          for call in sentence_transformers.SentenceTransformer.call_args_list],
+                         [{"dtype": torch.float16}, {"torch_dtype": torch.float16}])
+        model.encode.assert_called_once()
+        torch.cuda.empty_cache.assert_called_once()
 
 
 class Dataset:
@@ -133,6 +163,45 @@ class PipelineTests(unittest.TestCase):
         self.encode = self.enterContext(patch.object(ZeroCostTopicEngine, "_encode", side_effect=Dataset.encode))
         self.enterContext(patch.object(ZeroCostTopicEngine, "_labels", side_effect=Dataset.labels))
         self.enterContext(patch.dict("sys.modules", {"turftopic": None}))
+        self.gpu_available = self.enterContext(patch("tracker.clustering.qwen_gpu_available", return_value=False))
+
+    def test_auto_prefers_qwen_when_gpu_is_available(self):
+        self.gpu_available.return_value = True
+        result = self.data.engine.run(self.data.topic_id, prefer_gpu_qwen=None, now=self.data.now)
+        self.assertEqual(result["model_name"], GPU_MODEL)
+        self.assertTrue(result["gpu_available"])
+        self.assertEqual(result["guidance"], "")
+        self.encode.assert_called_once()
+        self.assertEqual(self.encode.call_args.args[0], GPU_MODEL)
+
+    def test_auto_uses_cpu_without_qwen_guidance_on_cpu_only_hosts(self):
+        result = self.data.engine.run(self.data.topic_id, prefer_gpu_qwen=None, now=self.data.now)
+        self.assertEqual(result["model_name"], CPU_MODEL)
+        self.assertFalse(result["gpu_available"])
+        self.assertEqual(result["guidance"], "")
+        self.encode.assert_called_once()
+        self.assertEqual(self.encode.call_args.args[0], CPU_MODEL)
+
+    def test_explicit_cpu_uses_bge_even_when_gpu_is_available(self):
+        self.gpu_available.return_value = True
+        result = self.data.engine.run(self.data.topic_id, prefer_gpu_qwen=False, now=self.data.now)
+        self.assertEqual(result["model_name"], CPU_MODEL)
+        self.assertTrue(result["gpu_available"])
+        self.assertEqual(result["guidance"], "")
+        self.encode.assert_called_once()
+        self.assertEqual(self.encode.call_args.args[0], CPU_MODEL)
+
+    def test_explicit_gpu_falls_back_with_guidance(self):
+        def encode(model, texts):
+            if model == GPU_MODEL:
+                raise RuntimeError("CUDA 不可用")
+            return Dataset.encode(model, texts)
+
+        self.encode.side_effect = encode
+        result = self.data.engine.run(self.data.topic_id, prefer_gpu_qwen=True, now=self.data.now)
+        self.assertEqual([call.args[0] for call in self.encode.call_args_list], [GPU_MODEL, CPU_MODEL])
+        self.assertEqual(result["model_name"], CPU_MODEL)
+        self.assertIn("Qwen GPU 不可用", result["guidance"])
 
     def test_embedding_cache_medoid_curves_macro_and_hourly_id_alignment(self):
         db, topic_id, now = self.data.db, self.data.topic_id, self.data.now
@@ -224,12 +293,18 @@ class PipelineTests(unittest.TestCase):
     def test_rest_clusters_agent_prompt_and_maintenance(self):
         root = f"/api/topics/{self.data.topic_id}"
         with TestClient(create_app(self.data.db.path, autostart=False), base_url="http://127.0.0.1") as client:
-            self.assertIsNone(client.get(root + "/clusters").json()["engine"])
+            initial = client.get(root + "/clusters").json()
+            self.assertIsNone(initial["engine"])
+            self.assertIsNone(initial["model_name"])
+            self.assertIs(initial["gpu_available"], False)
             self.assertEqual(client.post(root + "/cluster", json={"prefer_gpu_qwen": "false"}).status_code, 422)
+            self.gpu_available.return_value = True
             response = client.post(root + "/cluster", json={})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()["cluster_count"], 2)
             data = client.get(root + "/clusters?range=7d&limit=1").json()
+            self.assertEqual(data["model_name"], GPU_MODEL)
+            self.assertIs(data["gpu_available"], True)
             cluster, = data["clusters"]
             self.assertEqual(data["macro_groups"][0]["cluster_count"], 2)
             self.assertLessEqual(METRIC_KEYS, set(data["metrics"]))
@@ -257,6 +332,16 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(client.post("/api/maintenance").json()["wal_bytes_after"], 0)
             self.assertEqual(client.get("/api/maintenance/status").json()["state"], "completed")
 
+    def test_rest_cluster_omitted_model_preference_passes_none(self):
+        root = f"/api/topics/{self.data.topic_id}/cluster"
+        with (TestClient(create_app(self.data.db.path, autostart=False), base_url="http://127.0.0.1") as client,
+              patch.object(ZeroCostTopicEngine, "run", return_value={}) as run):
+            for options in ({}, {"json": {}}, {"json": {"prefer_gpu_qwen": None}}):
+                with self.subTest(options=options):
+                    run.reset_mock()
+                    self.assertEqual(client.post(root, **options).status_code, 200)
+                    run.assert_called_once_with(self.data.topic_id, prefer_gpu_qwen=None, window_hours=72)
+
 
 @unittest.skipIf(np is None, "install requirements-cluster.txt")
 class ClusteringMCPTests(unittest.IsolatedAsyncioTestCase):
@@ -264,7 +349,8 @@ class ClusteringMCPTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             data = Dataset(Path(folder) / "radar.sqlite")
             data.seed()
-            with (patch.object(ZeroCostTopicEngine, "_encode", side_effect=Dataset.encode),
+            with (patch("tracker.clustering.qwen_gpu_available", return_value=False),
+                  patch.object(ZeroCostTopicEngine, "_encode", side_effect=Dataset.encode),
                   patch.object(ZeroCostTopicEngine, "_labels", side_effect=Dataset.labels),
                   patch.dict("sys.modules", {"turftopic": None})):
                 data.engine.run(data.topic_id, now=data.now)

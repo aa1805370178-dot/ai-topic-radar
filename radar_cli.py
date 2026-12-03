@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from tracker import PLATFORMS
-from tracker.analytics import aggregate_topic
+from tracker.analytics import RANGES, aggregate_topic, lifecycle_fields, topic_metrics
 from tracker.clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
 from tracker.db import DEFAULT_DB, Database, migrate_timeseries, topic_row
 from tracker.scheduler import Scheduler
@@ -23,6 +23,7 @@ def print_cluster_table(result):
 
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
+    model = result["model_name"] or "暂无"
     lines = ["子话题前 5 名（按 24 小时互动增量）",
              "| 子话题 | 生命周期 | 新作品/小时 | 播放/小时（基线倍数） | 流量加速度（基线变化） | 新作者（基线倍数） | 跨平台 | 小作者超额 | 供给倍数（饱和指数） |",
              "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -38,6 +39,7 @@ def print_cluster_table(result):
                  f"{number(metrics['small_creator_outperformance'], '×')}{basis}",
                  f"{number(metrics['supply_growth_rate'], '×')}（{number(metrics['supply_saturation_index'])}）"]
         lines.append("| " + " | ".join(cells) + " |")
+    print(f"聚类模型：{model} · {result['cluster_count']} 个子话题", file=sys.stderr)
     print("\n".join(lines) if result["clusters"] else "暂无子话题可展示。", file=sys.stderr)
 
 
@@ -57,7 +59,15 @@ def main():
     cluster = commands.add_parser("cluster", help="运行本地语义清洗与聚类")
     cluster.add_argument("--topic-id", required=True, type=int)
     cluster.add_argument("--window-hours", type=int, default=72)
-    cluster.add_argument("--prefer-gpu-qwen", action="store_true")
+    model = cluster.add_mutually_exclusive_group()
+    model.add_argument("--gpu", "--prefer-gpu-qwen", dest="prefer_gpu_qwen", action="store_true", default=None,
+                       help="优先尝试 Qwen GPU，失败时提示并回退（默认自动探测）")
+    model.add_argument("--cpu", dest="prefer_gpu_qwen", action="store_false", help="使用 CPU 编码")
+    summary = commands.add_parser("agent-summary", help="读取话题、子话题与认证覆盖的 Agent 摘要")
+    summary.add_argument("--topic-id", type=int)
+    summary.add_argument("--range", choices=RANGES, default="24h")
+    metrics = commands.add_parser("metrics", help="读取话题的八项动力学指标")
+    metrics.add_argument("--topic-id", required=True, type=int)
     commands.add_parser("maintenance", help="清理采集日志、压缩旧采样并收拢 SQLite WAL")
     commands.add_parser("migrate", help="无损导入旧库")
     reaggregate = commands.add_parser("reaggregate", help="重算现有话题的小时和日曲线")
@@ -108,6 +118,21 @@ def main():
             parser.exit(1, str(exc)+"\n")
         return 0
     migration = db.initialize()
+    if args.command == "agent-summary":
+        from tracker.analyzer import build_agent_summary
+
+        try:
+            output(build_agent_summary(db, vault, args.topic_id, args.range, top_works=5))
+        except LookupError as exc:
+            parser.exit(1, str(exc) + "\n")
+        return 0
+    if args.command == "metrics":
+        topic = db.topic(args.topic_id)
+        if topic is None:
+            parser.error("话题不存在")
+        with db.connect() as conn:
+            output({"topic_id": topic["id"], **lifecycle_fields(topic_metrics(conn, topic))})
+        return 0
     if args.command == "cluster":
         try:
             result = ZeroCostTopicEngine(db).run(args.topic_id, prefer_gpu_qwen=args.prefer_gpu_qwen,

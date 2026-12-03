@@ -6,6 +6,23 @@ license: MIT
 
 # AI 热点雷达
 
+**① 多平台采集 → ② 本地零成本语义清洗聚类 + 8 项算法动力学指标 → ③ 通用 Agent 接入分析**
+
+雷达把 B站、微博、抖音、小红书和外部工具的观测保存在本地。聚类在 CUDA 和 `sentence-transformers` 可用时自动优先使用 `Qwen/Qwen3-Embedding-0.6B`（GPU FP16），无 CUDA 时自动回退到 `BAAI/bge-small-zh-v1.5`（CPU）。Agent 使用保存的聚类与指标核验传播过程。
+
+## 通用 Agent 接入分析（Universal Agent Connection）
+
+Claude Code、OpenAI Codex、Antigravity、OpenClaw、DSH、Gemini CLI、自定义 CLI 和其他 Agent 可选择自己支持的接入方式。以下以话题 ID `1` 为例。
+
+| 通道 | 读取或运行 |
+| --- | --- |
+| MCP | 通过 stdio 启动 `python -m tracker.mcp_server`。用 `radar_agent_summary(topic_id=1, period="24h")` 和 `radar_topic_clusters(topic_id=1, period="24h", limit=5)` 获取证据。原生 DSH 插件提供同名工具。 |
+| CLI | 在项目目录用 `python radar_cli.py agent-summary --topic-id 1 --range 24h` 读取摘要，用 `python radar_cli.py metrics --topic-id 1` 读取指标。用户要求刷新时运行 `python radar_cli.py cluster --topic-id 1`。 |
+| REST | 仪表盘运行时，从 `http://127.0.0.1:8765` 读取 `GET /api/agent/summary?topic_id=1&range=24h`、`GET /api/topics/1/metrics` 和 `GET /api/topics/1/clusters?range=24h&limit=5`。 |
+| 网页 AI / 自定义 CLI | 在仪表盘点击「复制分析 Prompt」，把它粘贴到网页 AI 或交给支持文本输入的 Agent。自定义 CLI 也可在面板以 stdin → stdout 方式运行。 |
+
+用 `model_name` 说明已保存结果的实际编码模型，用 `gpu_available` 说明当前主机的 Qwen GPU 可用性。
+
 ## Deep-research 核验流程
 
 1. 用 `radar_agent_summary` 查看话题和前五个子话题的动力学指标、波峰、主要作品和认证覆盖。`radar_traffic_summary` 提供同一摘要。用 `radar_topic_curves` 核对各平台的波峰与增量。默认使用 `24h`，也支持 `7d`、`30d` 或 `all`。小时曲线适合当天，长周期可选 `granularity="day"`。用户提供名称时先用 `radar_list_topics` 获取 ID，DSH 使用 `radar_manage_topic(action="list")`。

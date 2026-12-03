@@ -9,7 +9,8 @@ const state = {id: null, overview: null, range: "24h", visible: new Set(names), 
     providers: null, providerError: "", analysisTopicId: null, analyses: [], analysisRecord: null,
     selectedAnalysisId: null, analysisRequest: 0, analysisLoading: false,
     metrics: null, metricsRequest: 0, metricsError: false,
-    clusters: null, clusterRequest: 0, clusterError: false, macroGroup: null, clusterLimit: 20};
+    clusters: null, clusterRequest: 0, clusterError: false, clusterGpuOverride: false,
+    macroGroup: null, clusterLimit: 20};
 const number = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
 const fmt = (value) => value == null ? "—" : number.format(value);
 const dayFmt = new Intl.DateTimeFormat("zh-CN", {month: "numeric", day: "numeric", timeZone: "UTC"});
@@ -244,6 +245,7 @@ async function loadClusters() {
         if (request !== state.clusterRequest) return;
         state.clusters = result;
         state.clusterError = false;
+        if (!state.clusterGpuOverride) $("#cluster-gpu").checked = result.gpu_available;
         if (!result.macro_groups.some((group) => group.macro_group === state.macroGroup)) state.macroGroup = null;
         renderClusters();
     } catch (error) {
@@ -380,7 +382,8 @@ function renderClusterStatus() {
     } else if (state.clusterError) {
         status.textContent = "子话题暂不可用";
     } else if (data?.engine) {
-        status.textContent = `${data.cluster_count} 个子话题 · ${data.total_works} 件作品 · 噪声 ${fmt(data.noise_ratio * 100)}% · ${date(data.clustered_at)}`
+        status.textContent = (data.model_name ? `模型 ${data.model_name} · ` : "")
+            + `${data.cluster_count} 个子话题 · ${data.total_works} 件作品 · 噪声 ${fmt(data.noise_ratio * 100)}% · ${date(data.clustered_at)}`
             + (data.guidance ? ` · ${data.guidance}` : "");
     } else {
         status.textContent = data ? "尚无聚类结果" : "正在读取聚类结果…";
@@ -388,6 +391,7 @@ function renderClusterStatus() {
 }
 
 function renderClusters() {
+    renderClusterStatus();
     const data = state.clusters;
     const tabs = $("#cluster-groups");
     const cards = $("#cluster-cards");
@@ -424,7 +428,8 @@ async function runClustering() {
     control.textContent = "聚类运行中…";
     renderClusterStatus();
     try {
-        const result = await api(`/api/topics/${topicId}/cluster`, "POST", {prefer_gpu_qwen: $("#cluster-gpu").checked});
+        const preferGpu = state.clusterGpuOverride ? $("#cluster-gpu").checked : null;
+        const result = await api(`/api/topics/${topicId}/cluster`, "POST", {prefer_gpu_qwen: preferGpu});
         if (topicId === state.id) await loadClusters();
         toast(`聚类完成 · ${result.cluster_count} 个子话题`);
     } catch (error) { report(error); }
@@ -1231,6 +1236,7 @@ $("#agent-config-open").onclick = () => openAgentConfig().catch(report);
 $("#agent-config-form").onsubmit = saveAgentConfig;
 $("#analysis-run").onclick = startAnalysis;
 $("#analysis-copy-prompt").onclick = () => copyAnalysisPrompt().catch(report);
+$("#cluster-gpu").onchange = () => { state.clusterGpuOverride = true; };
 $("#cluster-run").onclick = () => runClustering().catch(report);
 $("#pin-form").onsubmit = async (event) => {
     event.preventDefault();

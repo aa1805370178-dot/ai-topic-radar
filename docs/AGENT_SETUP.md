@@ -1,8 +1,22 @@
 # 面向 Agent 的接入指南
 
-先按项目首页安装雷达。下面的 `C:/tools/ai-topic-radar` 与 `/home/you/ai-topic-radar` 是示例绝对路径，请替换为实际项目位置。Windows 使用 `.venv/Scripts/python.exe`，macOS / Linux 使用 `.venv/bin/python`。
+先按项目首页安装 L1 基础看板。L2 可直接在面板调用已安装并登录的 CLI，L3 可将雷达工具和技能添加到 Agent 工作区。下面的 `C:/tools/ai-topic-radar` 与 `/home/you/ai-topic-radar` 是示例绝对路径，请替换为实际项目位置。Windows 使用 `.venv/Scripts/python.exe`，macOS / Linux 使用 `.venv/bin/python`。
 
-MCP 通过 stdio 访问本地 SQLite，可独立运行。DSH 通过本地 HTTP 面板访问同一数据。两种接入方式都使用本机面板配置凭证。[手动获取凭证](CREDENTIALS.md)
+MCP Server 通过 stdio 访问本地 SQLite，可独立运行。原生 DSH 插件通过本地 HTTP 面板访问同一数据。两种接入方式都使用本机面板配置凭证。[手动获取凭证](CREDENTIALS.md)
+
+## L2 本机 CLI 命令
+
+在「本机 Agent 深度分析」选择已探测到的 CLI。可用状态表示面板可以解析并启动命令，登录和模型配置由对应 CLI 管理。
+
+| Agent | 默认模板 |
+| --- | --- |
+| Antigravity | `agy -p` |
+| Codex | `codex exec -s read-only -` |
+| Claude Code | `claude -p` |
+| DeepSeek Harness | `dsh --profile headless -` |
+| WorkBuddy / CodeBuddy | `codebuddy -p` |
+
+CLI 更新参数时，在「自定义命令」编辑对应模板并保存。也可以新增自己的程序，例如 `python "C:/tools/my agent/briefing.py"`。程序从 UTF-8 stdin 读入完整 Prompt，从 stdout 返回 Markdown，诊断写入 stderr。含空格的参数请用引号包住整个参数。Windows 上会直接启动可执行文件或 npm shim 指向的入口。自定义配置保存在 `data/agent_cli.json`，无可用 CLI 时仍可复制 Prompt。
 
 ## Claude Code
 
@@ -88,7 +102,37 @@ agy plugin list
 
 [Antigravity MCP 文档](https://antigravity.google/docs/mcp) · [Antigravity 插件文档](https://antigravity.google/docs/build-plugins)
 
+## WorkBuddy / CodeBuddy
+
+### WorkBuddy 桌面自定义 MCP 连接器
+
+在桌面端从「连接器」打开「自定义连接器」，选择本地命令（stdio）。在支持 JSON 的配置界面，将下列条目合并到 `mcpServers`。如果界面提供分开的字段，填入名称 `ai-topic-radar`、Python 绝对路径、参数 `-m` 和 `tracker.mcp_server`。启用后在会话内调用 `radar_traffic_summary` 确认连接。仅提供远程 URL 的客户端可使用面板的「复制分析 Prompt」。[WorkBuddy 连接器说明](https://www.tencentcloud.com/zh/document/product/1316/84494) · [WorkBuddy stdio 配置](https://open.workbuddy.cn/docs/connector)
+
+```json
+{
+  "mcpServers": {
+    "ai-topic-radar": {
+      "type": "stdio",
+      "command": "C:/tools/ai-topic-radar/.venv/Scripts/python.exe",
+      "args": ["-m", "tracker.mcp_server"]
+    }
+  }
+}
+```
+
+### CodeBuddy CLI 与技能
+
+在已激活 `.venv` 的项目终端使用根目录自带的 [`.mcp.json`](../.mcp.json)。登录 CodeBuddy 后启动，并在会话中用 `/mcp` 检查：
+
+```bash
+codebuddy --mcp-config .mcp.json
+```
+
+把 [雷达技能目录](../skills/ai-topic-radar) 复制到项目的 `.codebuddy/skills/ai-topic-radar/`，或复制到用户目录 `~/.codebuddy/skills/ai-topic-radar/`，使该目录直接包含 `SKILL.md`。重启会话后，让 CodeBuddy 使用 AI 热点雷达技能核验一个话题。[CodeBuddy CLI 参数](https://www.codebuddy.ai/docs/cli/reference) · [CodeBuddy 技能目录](https://www.codebuddy.ai/docs/cli/skills)
+
 ## DeepSeek Harness（DSH）
+
+### 原生雷达插件
 
 使用 Node.js 22.5+ 和 DSH 0.2.0-rc.2+。把插件添加到你实际使用的 profile，下面使用 `web`。
 
@@ -119,6 +163,39 @@ dsh --profile web
 ```
 
 macOS / Linux 把第一个参数替换为 `/home/you/ai-topic-radar/.venv/bin/python`，再更新 `startCwd`。工具先请求 `/ping`，服务未就绪时才使用配置的命令启动。保持 `startCommand` 为空时，由你负责启动仪表盘。[DSH 插件说明](../plugins/dsh-ai-topic-radar/README.md) · [上游的 profile 与 bundle 架构](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md)
+
+### 使用 DSH MCP 客户端
+
+若希望 DSH 直接启动雷达 MCP Server，可给所用 profile 添加与当前 DSH 版本兼容的 MCP 客户端。下面以 `web` 为例。
+
+```bash
+dsh plugin --profile web add @deepseek-ai/dsh-mcp-client
+```
+
+将该条目合并到 `$DSH_HOME/profiles/web/cordis.patch.yml`，然后重启对应 profile。会话中可查找 `mcp__ai-topic-radar__radar_traffic_summary`。
+
+```yaml
+- insert:
+    - id: mcp-ai-topic-radar
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: ai-topic-radar
+        transport: stdio
+        command: "C:/tools/ai-topic-radar/.venv/Scripts/python.exe"
+        args: ["-m", "tracker.mcp_server"]
+```
+
+[DSH MCP 客户端配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.zh.md)
+
+### 从面板运行 DSH headless
+
+在本机配置 DSH 的模型凭据，确认 `dsh` 在面板进程的 PATH 中。面板默认执行 `dsh --profile headless -`，将完整 Prompt 送入 stdin 并读取 stdout 的最终文本。可在 Bash 等支持输入重定向的终端用 UTF-8 文件验证：
+
+```bash
+dsh --profile headless - < prompt.md
+```
+
+如果 headless 会话还需要雷达 MCP 工具，可把 MCP 客户端依赖与配置添加到 `headless` profile。[DSH headless 参数与 stdin 行为](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.md)
 
 ## 工具与数据口径
 

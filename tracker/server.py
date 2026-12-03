@@ -19,9 +19,10 @@ from . import PLATFORMS, ROOT, VERSION
 from .adapters import verify_credentials
 from .adapters.base import BoardEntry, MetricPoint, NormalizedWork, clean_text, parse_work_url, work_url
 from .analytics import agent_digest, agent_topic_summary, aggregate_topic, curves, list_works, topic_summary
+from .analyzer import MAX_TEMPLATE, AgentConfig, AgentConfigError, AnalysisBusy, Analyzer
 from .db import DEFAULT_DB, Database, now_ts, topic_row
 from .scheduler import Scheduler
-from .vault import FIELDS, BrowserLogin, Vault, VaultError
+from .vault import FIELDS, BrowserLogin, Vault, VaultError, auth_coverage, redact_agent_fields
 
 Platform = Literal["B站", "微博", "抖音", "小红书"]
 AuthPlatform = Literal["B站", "微博", "抖音", "小红书", "tikhub"]
@@ -204,16 +205,19 @@ class ScheduleInput(StrictModel):
         return self
 
 
-def redact_agent_fields(value, redact, field=None):
-    # Only stored human-readable fields can contain arbitrary upstream or user input.
-    if isinstance(value, dict):
-        return {key: redact_agent_fields(item, redact, key) for key, item in value.items()}
-    if isinstance(value, list):
-        return [redact_agent_fields(item, redact, field) for item in value]
-    if isinstance(value, str) and field in {"name", "title", "author", "notes", "keywords", "exclude", "url", "work_id"}:
-        result = redact(value)
-        return "" if field == "url" and result != value else result
-    return value
+CommandTemplate = Annotated[str, StringConstraints(max_length=MAX_TEMPLATE)]
+AnalysisFocus = Annotated[str, StringConstraints(max_length=2000)]
+
+
+class AgentProvidersInput(StrictModel):
+    overrides: dict[str, CommandTemplate] = Field(default_factory=dict, max_length=5)
+    custom_command: CommandTemplate = ""
+
+
+class AnalyzeInput(StrictModel):
+    provider: str = Field(min_length=1, max_length=32)
+    range: Period = "24h"
+    focus: AnalysisFocus = ""
 
 
 def database_fingerprint(path):
@@ -224,6 +228,7 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     db = Database(db_path)
     fingerprint = database_fingerprint(db.path)
     vault = Vault(vault_path or db.path.parent / "secrets.json")
+    agent_config = AgentConfig(db.path.parent / "agent_cli.json")
     browser = BrowserLogin(vault)
     scheduler_options = {}
     if adapter_factory is not None:
@@ -235,11 +240,13 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     async def lifespan(app):
         db.initialize()
         app.state.scheduler = Scheduler(db, vault, browser, **scheduler_options)
+        app.state.analyzer = Analyzer(db, vault, agent_config)
         if autostart:
             app.state.scheduler.start()
         try:
             yield
         finally:
+            app.state.analyzer.close()
             app.state.scheduler.stop()
             browser.close()
 
@@ -271,6 +278,10 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
 
     @app.exception_handler(VaultError)
     async def vault_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(AgentConfigError)
+    async def agent_config_error(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     def get_topic(topic_id):
@@ -307,32 +318,51 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
                     raise HTTPException(404, "话题不存在")
                 topics = [topic]
             summaries = agent_output([agent_topic_summary(conn, topic, range, top_works, now) for topic in topics])
-        warnings = []
         selected = {name for topic in topics for name in topic["platforms"]}
-        try:
-            auth = auth_status()
-            for name, status in auth["platforms"].items():
-                if name not in selected:
-                    continue
-                fields = set(status["configured_fields"])
-                if "cookie" not in fields:
-                    alternatives = []
-                    if {"app_id", "app_secret"} <= fields:
-                        alternatives.append("开放平台")
-                    if auth["tikhub"]["configured"]:
-                        alternatives.append("TikHub")
-                    fallback = "、".join(alternatives) if alternatives else "公开渠道"
-                    warnings.append({"platform": name, "code": "missing_login",
-                                     "message": f"{name} 缺少网页登录凭证，当前可尝试{fallback}，覆盖可能受限。"})
-                elif status["verified_ok"] is False:
-                    warnings.append({"platform": name, "code": "unverified_login",
-                                     "message": f"{name} 上次认证未通过，请在面板内检查登录或应用权限。"})
-        except VaultError:
-            auth = {"platforms": {}, "tikhub": None}
-            warnings.append({"platform": None, "code": "unavailable",
-                             "message": "本地凭证文件无法读取，暂时无法判断认证覆盖。"})
+        auth, warnings = auth_coverage(vault, [name for name in PLATFORMS if name in selected])
         return {"range": range, "generated_at": now, "topics": summaries, "auth": auth,
                 "auth_warnings": warnings, "markdown": agent_digest(range, summaries, warnings)}
+
+    @app.get("/api/agent/providers")
+    def agent_providers():
+        return agent_config.providers()
+
+    @app.post("/api/agent/providers")
+    def save_agent_providers(body: AgentProvidersInput):
+        agent_config.save(body.overrides, body.custom_command)
+        return agent_config.providers()
+
+    @app.get("/api/topics/{topic_id}/analysis-prompt")
+    def analysis_prompt(topic_id: int, range: Period = "24h", focus: AnalysisFocus = ""):
+        try:
+            prompt = app.state.analyzer.prompt(topic_id, range, focus)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        return {"topic_id": topic_id, "range": range, "prompt": prompt}
+
+    @app.post("/api/topics/{topic_id}/analyze", status_code=202)
+    def analyze_topic(topic_id: int, body: AnalyzeInput):
+        get_topic(topic_id)
+        try:
+            return app.state.analyzer.start(topic_id, body.provider, body.range, body.focus)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except AnalysisBusy as exc:
+            raise HTTPException(429, str(exc)) from None
+
+    @app.get("/api/topics/{topic_id}/analyses")
+    def topic_analyses(topic_id: int, limit: Annotated[int, Query(ge=1, le=100)] = 10):
+        try:
+            return {"items": app.state.analyzer.history(topic_id, limit)}
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    @app.get("/api/analyses/{analysis_id}")
+    def analysis(analysis_id: int):
+        try:
+            return app.state.analyzer.read(analysis_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
 
     @app.get("/api/schedule")
     def schedule(request: Request, limit_runs: Annotated[int, Query(ge=1, le=100)] = 10):

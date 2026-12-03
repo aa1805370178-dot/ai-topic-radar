@@ -1,11 +1,13 @@
 const $ = (selector, root = document) => root.querySelector(selector);
-const colors = {"B站": "#FB7299", "微博": "#FF8200", "抖音": "#00F2EA", "小红书": "#FF2442"};
+const colors = {"B站": "#fb7299", "微博": "#ff8c1a", "抖音": "#2dd4bf", "小红书": "#ff3b5c"};
 const names = Object.keys(colors);
 const topicStates = {active: "启用", paused: "暂停", archived: "已归档"};
 const tiers = {hot: "热门", warm: "温热", cold: "长尾", stopped: "已停止"};
-const stageLabels = {board: "热榜", resample: "回访", discover: "发现", aggregate: "聚合"};
+const stageLabels = {board: "热榜", resample: "回访", discover: "发现", aggregate: "聚合", ingest: "外部写入"};
 const state = {id: null, overview: null, range: "24h", visible: new Set(names), curves: null,
-    bucket: null, editing: null, work: null, revision: 0, chartRequest: 0, workRequest: 0};
+    bucket: null, editing: null, work: null, revision: 0, chartRequest: 0, workRequest: 0,
+    providers: null, providerError: "", analysisTopicId: null, analyses: [], analysisRecord: null,
+    selectedAnalysisId: null, analysisRequest: 0, analysisLoading: false};
 const number = new Intl.NumberFormat("zh-CN", {maximumFractionDigits: 2});
 const fmt = (value) => value == null ? "—" : number.format(value);
 const dayFmt = new Intl.DateTimeFormat("zh-CN", {month: "numeric", day: "numeric", timeZone: "UTC"});
@@ -43,7 +45,11 @@ async function api(path, method = "GET", payload) {
     });
     if (response.status === 204) return null;
     const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "本机服务请求失败");
+    if (!response.ok) {
+        const error = new Error(typeof result.detail === "string" ? result.detail : "本机服务请求失败");
+        error.status = response.status;
+        throw error;
+    }
     return result;
 }
 
@@ -70,7 +76,7 @@ function sparkline(points) {
         [index * width / Math.max(1, points.length - 1), height - 3 - value / max * (height - 6)]);
     const graphic = svgElement("svg", {viewBox: `0 0 ${width} ${height}`, class: "sparkline", "aria-hidden": "true", preserveAspectRatio: "none"});
     graphic.append(svgElement("polyline", {points: coordinates.map((xy) => xy.join(",")).join(" "),
-        stroke: "#aebcff", "stroke-width": 1.4, fill: "none", "vector-effect": "non-scaling-stroke"}));
+        stroke: "#f59e0b", "stroke-width": 1.6, fill: "none", "vector-effect": "non-scaling-stroke"}));
     return graphic;
 }
 
@@ -110,7 +116,7 @@ function renderOverview() {
         const card = button("", () => selectTopic(item.id), "topic-card");
         card.setAttribute("aria-current", String(item.id === state.id));
         const heading = el("span", null, "topic-card-title");
-        heading.append(el("strong", item.name), el("span", topicStates[item.status], `badge ${item.status === "active" ? "good" : ""}`));
+        heading.append(el("strong", item.name), el("span", topicStates[item.status], `topic-state ${item.status === "active" ? "good" : ""}`));
         const stats = el("span", null, "topic-card-meta");
         const trend = item.trend_percent == null ? "—" : `${item.trend_percent > 0 ? "+" : ""}${fmt(item.trend_percent)}%`;
         stats.append(el("span", `${fmt(item.tracked_works)} 件作品`),
@@ -121,6 +127,7 @@ function renderOverview() {
     }
     $("#empty-topic").hidden = !!topic;
     $("#topic-detail").hidden = !topic;
+    if (state.analysisTopicId !== state.id) loadAnalysisTopic(state.id);
     authLights();
     schedulerStatus();
     if (!topic) return;
@@ -220,8 +227,8 @@ function chart(container, series, options = {}) {
         container.replaceChildren(el("div", "当前筛选范围暂无曲线数据", "chart-empty"));
         return;
     }
-    const w = Math.max(280, Math.round(container.clientWidth)), h = 292;
-    const pad = {left: 53, right: 18, top: 15, bottom: 38};
+    const w = Math.max(280, Math.round(container.clientWidth)), h = 326;
+    const pad = {left: 56, right: 20, top: 18, bottom: 40};
     const x0 = pad.left, x1 = w - pad.right, y0 = pad.top, y1 = h - pad.bottom;
     const last = Math.max(end || 0, timestamps.at(-1));
     const first = range ? Math.min(timestamps[0], last - range) : timestamps[0] === last ? last - 1 : timestamps[0];
@@ -235,13 +242,13 @@ function chart(container, series, options = {}) {
     if (choose) graphic.dataset.interactive = "";
     for (let index = 0; index <= 4; index++) {
         const ordinate = y0 + index / 4 * (y1 - y0);
-        graphic.append(svgElement("line", {x1: x0, x2: x1, y1: ordinate, y2: ordinate, stroke: "#303749"}));
-        const tick = svgElement("text", {x: x0 - 8, y: ordinate + 4, "text-anchor": "end", fill: "#a7b1ca", "font-size": 11});
+        graphic.append(svgElement("line", {x1: x0, x2: x1, y1: ordinate, y2: ordinate, stroke: "#1f2630", "stroke-dasharray": index === 4 ? "" : "3 4"}));
+        const tick = svgElement("text", {x: x0 - 10, y: ordinate + 4, "text-anchor": "end", fill: "#98a2ad", "font-size": 12});
         const value = rank ? 1 + index / 4 * (high - 1) : high * (1 - index / 4);
         tick.textContent = rank ? Math.round(value) : fmt(value);
         graphic.append(tick);
     }
-    const ticks = Math.max(2, Math.min(6, Math.floor((w - x0) / 104)));
+    const ticks = Math.max(2, Math.min(6, Math.floor((w - x0) / 108)));
     const hourly = range === 86400 && !daily;
     const labels = Array.from({length: ticks}, (_, index) => {
         const ts = first + (last - first) * index / (ticks - 1);
@@ -249,14 +256,14 @@ function chart(container, series, options = {}) {
     }).filter((ts) => ts >= first);
     for (const [index, ts] of labels.entries()) {
         const mark = svgElement("text", {x: x(ts), y: h - 12, "text-anchor": index === 0 ? "start" : index === labels.length - 1 ? "end" : "middle",
-            fill: "#a7b1ca", "font-size": 11});
+            fill: "#98a2ad", "font-size": 12});
         const interiorHour = hourly && index > 0 && index < labels.length - 1;
         mark.textContent = daily ? dayFmt.format(ts * 1000) : interiorHour ? hourFmt.format(ts * 1000) : date(ts);
         graphic.append(mark);
     }
     const lookup = new Map();
     for (const [key, points] of retained) {
-        const color = colors[key] || "#acb8ff";
+        const color = colors[key] || "#f59e0b";
         lookup.set(key, new Map(points.map(({ts, value}) => [ts, value])));
         let previous = null, path = "";
         const step = widthSeconds >= 3600 ? widthSeconds * 3 : Infinity;
@@ -268,14 +275,14 @@ function chart(container, series, options = {}) {
             path += `${previous === null || point.ts - previous > step ? "M" : "L"}${x(point.ts).toFixed(2)} ${y(point.value).toFixed(2)} `;
             previous = point.ts;
         }
-        graphic.append(svgElement("path", {d: path, stroke: color, "stroke-width": 1.7, fill: "none", "stroke-linejoin": "round"}));
+        graphic.append(svgElement("path", {d: path, stroke: color, "stroke-width": 2.1, fill: "none", "stroke-linejoin": "round", "stroke-linecap": "round"}));
         const stride = Math.max(1, Math.ceil(points.length / 100));
         for (const [index, point] of points.entries()) {
             if (index % stride !== 0) continue;
-            graphic.append(svgElement("circle", {cx: x(point.ts), cy: y(point.value), r: points.length > 100 ? 1.6 : 2.3, fill: color}));
+            graphic.append(svgElement("circle", {cx: x(point.ts), cy: y(point.value), r: points.length > 100 ? 1.8 : 2.6, fill: color}));
         }
     }
-    const cursor = svgElement("line", {y1: y0, y2: y1, stroke: "#cbd4fc", "stroke-dasharray": "4 4", visibility: "hidden"});
+    const cursor = svgElement("line", {y1: y0, y2: y1, stroke: "#f59e0b", "stroke-dasharray": "4 4", visibility: "hidden"});
     const dots = svgElement("g");
     graphic.append(cursor, dots);
     const tooltip = el("div", null, "chart-tooltip");
@@ -297,7 +304,7 @@ function chart(container, series, options = {}) {
             const line = el("div");
             line.append(name, el("strong", rank && value ? `第 ${value} 名` : fmt(value)));
             tooltip.append(line);
-            if (value != null) dots.append(svgElement("circle", {cx: x(ts), cy: y(value), r: 4, fill: colors[key] || "#acb8ff", stroke: "#151821"}));
+            if (value != null) dots.append(svgElement("circle", {cx: x(ts), cy: y(value), r: 4.5, fill: colors[key] || "#f59e0b", stroke: "#0b0e11", "stroke-width": 1.6}));
         }
         tooltip.hidden = !withTooltip;
         tooltip.style.left = `${Math.max(0, Math.min(x(ts) + 12, w - tooltip.offsetWidth))}px`;
@@ -402,7 +409,7 @@ async function loadWorks() {
         platform.prepend(swatch(item.platform));
         row.append(title, platform, el("td", item.pinned ? "已钉选" : tiers[item.tracking_tier]),
             el("td", fmt(item[showSpecific ? metric : "delta_engagement"]), "numeric"), el("td", fmt(item.engagement), "numeric"),
-            el("td", date(item.last_tracked_at)));
+            el("td", date(item.last_tracked_at), "numeric"));
         return row;
     }));
     if (!result.items.length) {
@@ -620,6 +627,308 @@ async function loadRuns() {
     if (!items.length) $("#run-items").append(el("p", "尚无采集记录", "muted"));
 }
 
+const analysisStatuses = {running: "分析中", completed: "已完成", failed: "失败"};
+const analysisRanges = {"24h": "24 小时", "7d": "7 天", "30d": "30 天", all: "全部历史"};
+const analysisTime = new Intl.DateTimeFormat("zh-CN", {month: "numeric", day: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
+const watchedAnalyses = new Set();
+const analysisSubmissions = new Set();
+
+function providerStatus(provider) {
+    if (provider.available) return "可用";
+    if (provider.installed || provider.command_template !== provider.default_template) return "命令不可用";
+    return provider.id === "custom" ? "未配置" : "未检测到";
+}
+
+function setProviders(result) {
+    state.providers = result.providers;
+    state.providerError = result.config_error || "";
+    const select = $("#agent-provider");
+    const previous = select.value;
+    const sorted = [...state.providers].sort((a, b) =>
+        Number(b.installed) - Number(a.installed) || Number(b.available) - Number(a.available));
+    select.replaceChildren(...sorted.map((provider) => {
+        const option = new Option(provider.available ? provider.label : provider.label + " · " + providerStatus(provider),
+            provider.id);
+        option.disabled = !provider.available;
+        option.title = provider.note;
+        return option;
+    }));
+    const available = sorted.filter((provider) => provider.available);
+    if (!available.length) select.prepend(new Option("选择本机 CLI", ""));
+    select.value = available.find((provider) => provider.id === previous)?.id || available[0]?.id || "";
+    renderAnalysis();
+}
+
+async function loadProviders() {
+    try {
+        setProviders(await api("/api/agent/providers"));
+    } catch (error) {
+        state.providerError = error.message;
+        renderAnalysis();
+    }
+}
+
+function appendReportInline(node, text) {
+    const tokens = /\[([^\]]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)|(https?:\/\/[^\s<>]+)|\*\*([^*]+)\*\*|\x60([^\x60]+)\x60/gi;
+    let offset = 0;
+    for (const match of text.matchAll(tokens)) {
+        node.append(text.slice(offset, match.index));
+        const [raw, label, link, bare, bold, code] = match;
+        if (link || bare) {
+            const value = link || bare.replace(/[.,;!?，。；！？）]+$/, "");
+            try {
+                const url = new URL(value);
+                if (url.username || url.password) throw new TypeError();
+                const anchor = el("a", label || value);
+                anchor.href = url.href;
+                anchor.target = "_blank";
+                anchor.rel = "noopener noreferrer";
+                node.append(anchor, bare ? bare.slice(value.length) : "");
+            } catch {
+                node.append(raw);
+            }
+        } else {
+            node.append(el(bold ? "strong" : "code", bold || code));
+        }
+        offset = match.index + raw.length;
+    }
+    node.append(text.slice(offset));
+}
+
+function renderReport(markdown) {
+    const report = el("div", null, "analysis-report");
+    let list, code;
+    for (const line of markdown.split(/\r?\n/)) {
+        if (/^\s*[\x60]{3}/.test(line)) {
+            if (code) {
+                code = null;
+            } else {
+                code = el("pre");
+                report.append(code);
+            }
+            list = null;
+        } else if (code) {
+            code.append(line + "\n");
+        } else if (line.trim()) {
+            const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+            const item = /^\s*(?:([-+*])|\d+[.)])\s+(.+)$/.exec(line);
+            if (item) {
+                const tag = item[1] ? "ul" : "ol";
+                if (list?.localName !== tag) {
+                    list = el(tag);
+                    report.append(list);
+                }
+                const entry = el("li");
+                appendReportInline(entry, item[2]);
+                list.append(entry);
+            } else {
+                list = null;
+                const block = el(heading ? "h" + Math.min(5, 2 + heading[1].length) : "p");
+                appendReportInline(block, heading ? heading[2] : line);
+                report.append(block);
+            }
+        } else {
+            list = null;
+        }
+    }
+    return report;
+}
+
+function renderAnalysis() {
+    const provider = state.providers?.find((item) => item.id === $("#agent-provider").value);
+    const submitting = analysisSubmissions.has(state.id);
+    const running = state.analyses.some((item) => item.status === "running");
+    const run = $("#analysis-run");
+    run.disabled = !state.id || !provider?.available || state.analysisLoading || submitting || running;
+    run.setAttribute("aria-busy", String(submitting || running));
+    run.textContent = submitting || running ? "分析中…" : "深度分析";
+    const status = $("#analysis-status");
+    const hint = submitting || running ? "本机 Agent 正在核验资料，完成后会自动更新。"
+        : state.providerError || (state.providers?.some((item) => item.available) === false
+            ? "本机没有可用的 Agent CLI。可以复制分析 Prompt，到常用的 AI 工具继续核验。" : "");
+    if (status.textContent !== hint) status.textContent = hint;
+    status.hidden = !hint;
+
+    const body = $("#analysis-body");
+    const record = state.analysisRecord;
+    body.replaceChildren();
+    if (record) {
+        body.append(el("p", [record.command_label || record.provider, analysisRanges[record.range_key],
+            date(record.created_at), analysisStatuses[record.status]].filter(Boolean).join(" · "), "analysis-report-meta"));
+        if (record.status === "completed") body.append(renderReport(record.markdown || ""));
+        if (record.status === "failed" && record.error) body.append(el("pre", record.error, "analysis-error"));
+    } else {
+        body.append(el("p", state.analysisLoading || state.selectedAnalysisId
+            ? "正在读取分析记录…" : "尚无深度分析记录。", "muted"));
+    }
+
+    const history = $("#analysis-history");
+    const focused = document.activeElement?.dataset.analysisId;
+    history.hidden = !state.analyses.length;
+    history.replaceChildren(el("span", "分析记录"));
+    for (const item of state.analyses) {
+        const entry = button([item.command_label || item.provider, analysisRanges[item.range_key],
+            analysisTime.format(item.created_at * 1000), analysisStatuses[item.status]].join(" · "),
+        () => showAnalysis(item.id).catch(report), "button subtle small");
+        entry.dataset.analysisId = item.id;
+        entry.setAttribute("aria-pressed", String(item.id === state.selectedAnalysisId));
+        history.append(entry);
+        if (entry.dataset.analysisId === focused) entry.focus({preventScroll: true});
+    }
+}
+
+function updateAnalysis(record) {
+    if (record.topic_id !== state.analysisTopicId) return;
+    const previous = state.analyses.find((item) => item.id === record.id);
+    if (previous && previous.status !== "running" && record.status === "running") return;
+    state.analyses = [record, ...state.analyses.filter((item) => item.id !== record.id)]
+        .sort((a, b) => b.created_at - a.created_at || b.id - a.id).slice(0, 10);
+    if (record.id === state.selectedAnalysisId) state.analysisRecord = record;
+    renderAnalysis();
+}
+
+function watchAnalysis(id) {
+    if (watchedAnalyses.has(id)) return;
+    const deadline = Date.now() + 300_000;
+    watchedAnalyses.add(id);
+    const tick = async () => {
+        try {
+            const record = await api("/api/analyses/" + id);
+            if (record.status !== "running") {
+                updateAnalysis(record);
+                watchedAnalyses.delete(id);
+                return;
+            }
+        } catch (error) {
+            if (error.status === 404 || Date.now() > deadline) {
+                watchedAnalyses.delete(id);
+                if (state.analyses.some((item) => item.id === id)) loadAnalysisTopic(state.id);
+                return;
+            }
+        }
+        setTimeout(tick, 1500);
+    };
+    setTimeout(tick, 800);
+}
+
+async function showAnalysis(id) {
+    state.selectedAnalysisId = id;
+    state.analysisRecord = state.analyses.find((item) => item.id === id) || null;
+    renderAnalysis();
+    const record = await api("/api/analyses/" + id);
+    updateAnalysis(record);
+    if (record.status === "running") watchAnalysis(id);
+}
+
+async function loadAnalysisTopic(topicId) {
+    state.analysisTopicId = topicId;
+    const request = ++state.analysisRequest;
+    state.analyses = [];
+    state.selectedAnalysisId = null;
+    state.analysisRecord = null;
+    state.analysisLoading = !!topicId;
+    renderAnalysis();
+    if (!topicId) return;
+    try {
+        const {items} = await api("/api/topics/" + topicId + "/analyses");
+        if (request !== state.analysisRequest) return;
+        state.analyses = items;
+        for (const item of items) if (item.status === "running") watchAnalysis(item.id);
+        if (items.length) await showAnalysis(items[0].id);
+    } catch (error) {
+        if (request === state.analysisRequest) report(error);
+    } finally {
+        if (request === state.analysisRequest) {
+            state.analysisLoading = false;
+            renderAnalysis();
+        }
+    }
+}
+
+async function startAnalysis() {
+    const topicId = state.id;
+    const range = state.range;
+    const provider = state.providers.find((item) => item.id === $("#agent-provider").value);
+    analysisSubmissions.add(topicId);
+    renderAnalysis();
+    try {
+        const record = await api("/api/topics/" + topicId + "/analyze", "POST", {provider: provider.id, range});
+        if (topicId === state.analysisTopicId) state.selectedAnalysisId = record.id;
+        updateAnalysis({...record, range_key: range, command_label: provider.label});
+        watchAnalysis(record.id);
+    } catch (error) {
+        report(error);
+    } finally {
+        analysisSubmissions.delete(topicId);
+        renderAnalysis();
+    }
+}
+
+async function copyAnalysisPrompt() {
+    const query = new URLSearchParams({range: state.range});
+    const {prompt} = await api("/api/topics/" + state.id + "/analysis-prompt?" + query);
+    try {
+        await navigator.clipboard.writeText(prompt);
+        toast("已复制分析 Prompt");
+    } catch {
+        $("#analysis-prompt-text").textContent = prompt;
+        $("#analysis-prompt-dialog").showModal();
+    }
+}
+
+function renderAgentConfig() {
+    const providers = state.providers || [];
+    $("#agent-provider-list").replaceChildren(...providers.filter((item) => item.id !== "custom").map((provider) => {
+        const row = el("label", null, "provider-item");
+        const name = el("strong", provider.label + " · " + providerStatus(provider));
+        const hint = el("span", provider.note, "field-hint");
+        const input = el("input");
+        input.name = provider.id;
+        input.maxLength = 500;
+        input.placeholder = provider.default_template;
+        input.value = provider.command_template === provider.default_template ? "" : provider.command_template;
+        row.append(name, hint, input);
+        return row;
+    }));
+    $("#custom-agent-command").value = providers.find((item) => item.id === "custom")?.command_template || "";
+    const error = $("#agent-config-error");
+    error.textContent = state.providerError;
+    error.hidden = !state.providerError;
+}
+
+async function openAgentConfig() {
+    const dialog = $("#agent-config-dialog");
+    if (dialog.open) return;
+    if (!state.providers) await loadProviders();
+    if (!dialog.open) {
+        renderAgentConfig();
+        dialog.showModal();
+    }
+}
+
+async function saveAgentConfig(event) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = $("button[type=submit]", form);
+    const error = $("#agent-config-error");
+    const data = new FormData(form);
+    const custom_command = data.get("custom_command");
+    data.delete("custom_command");
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+        setProviders(await api("/api/agent/providers", "POST", {overrides: Object.fromEntries(data), custom_command}));
+        $("#agent-config-dialog").close();
+        toast("已保存本机 Agent 命令");
+    } catch (failure) {
+        error.textContent = failure.message;
+        error.hidden = false;
+    } finally {
+        submit.disabled = false;
+    }
+}
+
 const watchedTasks = new Map();
 async function sample(all) {
     const path = all ? "/api/topics/sample" : `/api/topics/${state.id}/sample`;
@@ -689,6 +998,11 @@ $("#agent-summary-copy").onclick = async () => {
         toast("请选中预览文本后手动复制");
     }
 };
+$("#agent-provider").onchange = renderAnalysis;
+$("#agent-config-open").onclick = () => openAgentConfig().catch(report);
+$("#agent-config-form").onsubmit = saveAgentConfig;
+$("#analysis-run").onclick = startAnalysis;
+$("#analysis-copy-prompt").onclick = () => copyAnalysisPrompt().catch(report);
 $("#pin-form").onsubmit = async (event) => {
     event.preventDefault();
     const input = $("#pin-url");
@@ -720,4 +1034,5 @@ window.addEventListener("resize", () => {
 });
 rangeButtons();
 setInterval(schedulerStatus, 1000);
+loadProviders();
 poll();

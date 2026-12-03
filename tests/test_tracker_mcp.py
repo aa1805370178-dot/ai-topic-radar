@@ -83,7 +83,10 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("24 小时", markdown.text)
                 self.assertNotIn(secret, markdown.text)
                 prompt = await client.get_prompt("daily_topic_briefing")
-                self.assertIn("radar_traffic_summary", prompt.messages[0].content.text)
+                briefing = prompt.messages[0].content.text
+                for phrase in ("radar_traffic_summary", "radar_topic_curves", "deep-research",
+                               "可点击的原始 URL", "未决与信息缺口"):
+                    self.assertIn(phrase, briefing)
                 self.assertEqual(await call("manage_topic", action="delete", topic_id=topic_id), {"ok": True})
                 missing = await client.call_tool("radar_traffic_summary", {"topic_id": topic_id})
                 self.assertTrue(missing.isError)

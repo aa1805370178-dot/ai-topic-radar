@@ -45,6 +45,21 @@ CREATE TABLE IF NOT EXISTS topic_works (
 );
 CREATE INDEX IF NOT EXISTS idx_topic_works_tier ON topic_works(topic_id, tracking_tier, last_tracked_at);
 
+CREATE TABLE IF NOT EXISTS topic_analyses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    range_key TEXT NOT NULL DEFAULT '24h',
+    provider TEXT NOT NULL,
+    command_label TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running', -- running | completed | failed
+    prompt_preview TEXT NOT NULL DEFAULT '',
+    markdown TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_topic_analyses_topic ON topic_analyses(topic_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS work_metrics (
     platform TEXT NOT NULL,
     work_id TEXT NOT NULL,

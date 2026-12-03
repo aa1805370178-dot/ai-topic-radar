@@ -42,6 +42,45 @@ def credential_text(value):
     return isinstance(value, str) and len(value) <= 32000 and all(" " <= char <= "~" for char in value)
 
 
+def auth_coverage(vault, platforms):
+    try:
+        status = vault.status()
+    except VaultError:
+        return {"platforms": {}, "tikhub": None}, [{"platform": None, "code": "unavailable",
+            "message": "本地凭证文件无法读取，暂时无法判断认证覆盖。"}]
+    warnings = []
+    tikhub = status["tikhub"]
+    for name in platforms:
+        credential = status[name]
+        fields = set(credential["configured_fields"])
+        if "cookie" not in fields:
+            alternatives = []
+            if {"app_id", "app_secret"} <= fields:
+                alternatives.append("开放平台")
+            if tikhub["configured"]:
+                alternatives.append("TikHub")
+            fallback = "、".join(alternatives) if alternatives else "公开渠道"
+            warnings.append({"platform": name, "code": "missing_login",
+                             "message": f"{name} 缺少网页登录凭证，当前可尝试{fallback}，覆盖可能受限。"})
+        elif credential["verified_ok"] is False:
+            warnings.append({"platform": name, "code": "unverified_login",
+                             "message": f"{name} 上次认证未通过，请在面板内检查登录或应用权限。"})
+    return {"platforms": {name: status[name] for name in PLATFORMS}, "tikhub": tikhub}, warnings
+
+
+def redact_agent_fields(value, redact, field=None):
+    # Only stored human-readable fields can contain arbitrary upstream or user input.
+    if isinstance(value, dict):
+        return {key: redact_agent_fields(item, redact, key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_agent_fields(item, redact, field) for item in value]
+    if isinstance(value, str) and field in {
+            "name", "title", "author", "notes", "keywords", "exclude", "url", "work_id", "focus", "auth_status"}:
+        result = redact(value)
+        return "" if field == "url" and result != value else result
+    return value
+
+
 class Vault:
     def __init__(self, path=DATA_DIR / "secrets.json"):
         self.path = Path(path)

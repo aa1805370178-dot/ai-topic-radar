@@ -4,75 +4,156 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>AI 热点雷达</title>
+  <title>AI 热点雷达 · 多平台长期流量分析</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/assets/styles.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="AI 热点雷达主页"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>AI 热点雷达</a>
-    <div class="scheduler"><i id="scheduler-dot" class="dot"></i><span id="scheduler-status">正在连接</span></div>
+    <a class="brand" href="/" aria-label="AI 热点雷达主页">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="brand-name">AI 热点雷达</span>
+    </a>
+    <div class="scheduler" role="status">
+      <i id="scheduler-dot" class="dot"></i>
+      <span id="scheduler-status">正在连接</span>
+    </div>
     <div id="platform-status" class="platform-status" aria-label="平台认证"></div>
-    <button id="runs-open" class="button subtle" type="button">采集日志</button>
-    <button id="sample-all" class="button primary" type="button">立即全量采样</button>
+    <div class="topbar-actions">
+      <button id="runs-open" class="button subtle" type="button">采集日志</button>
+      <button id="sample-all" class="button primary" type="button">立即全量采样</button>
+    </div>
   </header>
 
   <div class="workspace">
-    <aside class="sidebar" aria-label="话题">
-      <div class="sidebar-head"><h2>追踪话题</h2><button id="topic-new" class="button small" type="button">＋ 新建</button></div>
+    <aside class="sidebar" aria-label="追踪话题">
+      <div class="sidebar-head">
+        <h2>追踪话题</h2>
+        <button id="topic-new" class="button small" type="button">＋ 新建</button>
+      </div>
       <div id="topic-list" class="topic-list"></div>
     </aside>
+
     <main>
-      <section id="empty-topic" class="panel empty-state" hidden>
-        <p>暂无追踪话题</p><button id="empty-new" class="button primary" type="button">新建追踪话题</button>
+      <section id="empty-topic" class="empty-state" hidden>
+        <h1>开始追踪第一个话题</h1>
+        <p>添加关键词与追踪平台，持续记录 24 小时、7 天至 30 天的多平台流量曲线。</p>
+        <button id="empty-new" class="button primary" type="button">新建追踪话题</button>
       </section>
+
       <div id="topic-detail" hidden>
         <section class="topic-heading">
-          <div><div class="section-label">话题分析</div><h1 id="topic-name"></h1><p id="topic-meta"></p></div>
-          <div class="actions"><button id="topic-edit" class="button" type="button">编辑话题</button><button id="sample-topic" class="button primary" type="button">立即采样</button></div>
+          <div class="topic-heading-copy">
+            <h1 id="topic-name"></h1>
+            <p id="topic-meta"></p>
+          </div>
+          <div class="actions">
+            <button id="topic-edit" class="button subtle" type="button">编辑话题</button>
+            <button id="sample-topic" class="button primary" type="button">立即采样</button>
+          </div>
         </section>
-        <section id="kpis" class="kpis" aria-label="话题概览"></section>
-        <section class="panel curve-panel">
+
+        <section id="kpis" class="kpis" aria-label="话题核心指标"></section>
+
+        <section class="section-block curve-panel">
           <div class="panel-head chart-head">
-            <div><h2>多平台流量曲线</h2><p id="curve-meta">按时间查看各平台走势</p></div>
+            <div>
+              <h2>多平台流量曲线</h2>
+              <p id="curve-meta">按时间查看各平台走势</p>
+            </div>
             <div class="toolbar">
               <div id="ranges" class="segmented" aria-label="曲线时间范围">
-                <button type="button" data-range="24h" aria-pressed="true">24 小时</button><button type="button" data-range="7d" aria-pressed="false">7 天</button><button type="button" data-range="30d" aria-pressed="false">30 天</button><button type="button" data-range="all" aria-pressed="false">全部</button>
+                <button type="button" data-range="24h" aria-pressed="true">24 小时</button>
+                <button type="button" data-range="7d" aria-pressed="false">7 天</button>
+                <button type="button" data-range="30d" aria-pressed="false">30 天</button>
+                <button type="button" data-range="all" aria-pressed="false">全部</button>
               </div>
-              <label class="sr-only" for="metric">指标</label><select id="metric">
-                <option value="normalized_index">跨平台热度指数</option><option value="delta_engagement">互动增量</option>
-                <option value="total_engagement">累计互动</option><option value="delta_comments">评论增量</option>
-                <option value="delta_views">播放增量</option><option value="delta_likes">点赞增量</option><option value="board_rank">热榜排名</option>
+              <label class="sr-only" for="metric">指标</label>
+              <select id="metric">
+                <option value="normalized_index">跨平台热度指数</option>
+                <option value="delta_engagement">互动增量</option>
+                <option value="total_engagement">累计互动</option>
+                <option value="delta_comments">评论增量</option>
+                <option value="delta_views">播放增量</option>
+                <option value="delta_likes">点赞增量</option>
+                <option value="board_rank">热榜排名</option>
               </select>
-              <label class="sr-only" for="granularity">粒度</label><select id="granularity">
-                <option value="raw">原始</option><option value="hour" selected>小时</option><option value="day">天</option>
+              <label class="sr-only" for="granularity">粒度</label>
+              <select id="granularity">
+                <option value="raw">原始</option>
+                <option value="hour" selected>小时</option>
+                <option value="day">天</option>
               </select>
-              <button id="agent-summary-open" class="button small" type="button">Agent 摘要</button>
+              <button id="agent-summary-open" class="button subtle small" type="button">Agent 摘要</button>
             </div>
           </div>
-          <div id="platform-toggles" class="chart-legend" aria-label="曲线平台"></div>
+
+          <div id="platform-toggles" class="chart-legend" aria-label="曲线平台筛选"></div>
           <div id="traffic-chart" class="chart-shell"></div>
           <div id="peaks" class="peaks" hidden></div>
         </section>
-        <section class="panel works-panel">
+
+        <section id="analysis-panel" class="section-block analysis-panel" aria-label="本机 Agent 深度分析">
+          <div class="panel-head analysis-head">
+            <div>
+              <h2>本机 Agent 深度分析</h2>
+              <p id="analysis-meta">基于当前话题曲线与波峰作品，调用你本机已配置的 Agent 做一手信源核验与归因。</p>
+            </div>
+            <div class="toolbar analysis-controls">
+              <label class="sr-only" for="agent-provider">选择本机 Agent</label>
+              <select id="agent-provider">
+                <option value="">正在探测本机 CLI…</option>
+              </select>
+              <button id="agent-config-open" class="button subtle small" type="button">自定义命令</button>
+              <button id="analysis-copy-prompt" class="button subtle small" type="button">复制分析 Prompt</button>
+              <button id="analysis-run" class="button primary small" type="button" disabled>深度分析</button>
+            </div>
+          </div>
+          <div id="analysis-status" class="analysis-status" role="status" hidden></div>
+          <div id="analysis-body" class="analysis-body">
+            <p class="muted">尚无深度分析记录。点击「深度分析」调用本机 Agent，或点击「复制分析 Prompt」粘贴到任意 AI 工具。</p>
+          </div>
+          <div id="analysis-history" class="analysis-history" hidden></div>
+        </section>
+
+        <section class="section-block works-panel">
           <div class="panel-head works-head">
-            <div><h2>追踪作品</h2><p id="drill-time">按最近 24 小时互动增量查看</p></div>
+            <div>
+              <h2>追踪作品</h2>
+              <p id="drill-time">近 24 小时互动增量与累计互动</p>
+            </div>
             <div class="toolbar">
               <button id="clear-drill" class="button small" type="button" hidden>清除时间筛选</button>
-              <label class="sr-only" for="work-platform">作品平台</label><select id="work-platform"><option value="">全部平台</option></select>
-              <label class="sr-only" for="work-sort">作品排序</label><select id="work-sort">
-                <option value="delta">按互动增量</option><option value="total">按累计互动</option><option value="newest">按加入时间</option>
+              <label class="sr-only" for="work-platform">作品平台</label>
+              <select id="work-platform"><option value="">全部平台</option></select>
+              <label class="sr-only" for="work-sort">作品排序</label>
+              <select id="work-sort">
+                <option value="delta">按互动增量</option>
+                <option value="total">按累计互动</option>
+                <option value="newest">按加入时间</option>
               </select>
             </div>
           </div>
+
           <form id="pin-form" class="pin-form">
-            <label class="sr-only" for="pin-url">作品链接</label><input id="pin-url" type="text" maxlength="4096" placeholder="粘贴 B站、微博、抖音或小红书作品链接" required>
+            <label class="sr-only" for="pin-url">作品链接</label>
+            <input id="pin-url" type="text" maxlength="4096" placeholder="粘贴 B站、微博、抖音或小红书作品链接，加入长期钉选回访池" required>
             <button class="button" type="submit">钉选作品</button>
           </form>
+
           <div class="table-wrap">
             <table>
-              <thead><tr><th>作品</th><th>平台</th><th>追踪级别</th><th id="work-delta-label" class="numeric">互动增量</th><th class="numeric">累计互动</th><th>最近回访</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>作品</th>
+                  <th>平台</th>
+                  <th>追踪级别</th>
+                  <th id="work-delta-label" class="numeric">互动增量</th>
+                  <th class="numeric">累计互动</th>
+                  <th class="numeric">最近回访</th>
+                </tr>
+              </thead>
               <tbody id="work-rows"></tbody>
             </table>
           </div>
@@ -83,15 +164,56 @@
 
   <dialog id="agent-summary-dialog" aria-labelledby="agent-summary-heading">
     <div class="dialog-body">
-      <div class="panel-head"><h2 id="agent-summary-heading">Agent 摘要</h2><button type="button" class="icon-button" data-close aria-label="关闭">×</button></div>
+      <div class="panel-head">
+        <h2 id="agent-summary-heading">Agent 摘要</h2>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
       <pre id="agent-summary-text" aria-live="polite"></pre>
-      <div class="panel-head"><code>radar_traffic_summary</code><button id="agent-summary-copy" class="button small" type="button" disabled>复制 Markdown</button></div>
+      <div class="panel-head">
+        <code>radar_traffic_summary</code>
+        <button id="agent-summary-copy" class="button small primary" type="button" disabled>复制 Markdown</button>
+      </div>
     </div>
+  </dialog>
+
+  <dialog id="analysis-prompt-dialog" aria-labelledby="analysis-prompt-heading">
+    <div class="dialog-body">
+      <div class="panel-head">
+        <h2 id="analysis-prompt-heading">分析 Prompt</h2>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
+      <p class="muted">剪贴板不可用，请选中文本后手动复制。</p>
+      <pre id="analysis-prompt-text" class="analysis-prompt-text"></pre>
+    </div>
+  </dialog>
+
+  <dialog id="agent-config-dialog" aria-labelledby="agent-config-heading">
+    <form id="agent-config-form" class="dialog-body">
+      <div class="panel-head">
+        <h2 id="agent-config-heading">本机 Agent 命令模板</h2>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
+      <p class="muted">模板通过标准输入传入 Prompt，通过标准输出读取 Markdown。留空可恢复默认命令。含空格的路径或参数需加引号。</p>
+      <div id="agent-provider-list" class="provider-list"></div>
+      <label>
+        自定义命令模板（可选）
+        <span class="field-hint">可使用已安装的 CLI 或脚本解释器，例如 dsh --profile headless -。</span>
+        <input id="custom-agent-command" name="custom_command" type="text" maxlength="500" placeholder="留空表示不启用自定义命令">
+      </label>
+      <p class="form-error" id="agent-config-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button subtle" data-close>取消</button>
+        <button type="submit" class="button primary">保存配置</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="topic-dialog">
     <form id="topic-form" class="dialog-body">
-      <div class="panel-head"><h2 id="topic-dialog-title"></h2><button type="button" class="icon-button" data-close aria-label="关闭">×</button></div>
+      <div class="panel-head">
+        <h2 id="topic-dialog-title"></h2>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
       <label>话题名称<input name="name" required maxlength="120"></label>
       <label>关键词与别名<span class="field-hint">逗号或换行分隔</span><textarea name="keywords" rows="2" required></textarea></label>
       <label>排除词<textarea name="exclude" rows="2"></textarea></label>
@@ -103,35 +225,64 @@
       </div>
       <label>备注<textarea name="notes" maxlength="4000" rows="2"></textarea></label>
       <p class="form-error" id="topic-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button id="topic-delete" type="button" class="button danger" hidden>删除话题</button><button type="button" class="button" data-close>取消</button><button type="submit" class="button primary">保存话题</button></div>
+      <div class="dialog-actions">
+        <button id="topic-delete" type="button" class="button danger" hidden>删除话题</button>
+        <button type="button" class="button subtle" data-close>取消</button>
+        <button type="submit" class="button primary">保存话题</button>
+      </div>
     </form>
   </dialog>
 
   <dialog id="auth-dialog" class="wide-dialog">
     <div class="dialog-body">
-      <div class="panel-head"><div><h2>凭证与登录</h2><p>凭证保存在本机，页面仅显示脱敏信息。</p></div><button type="button" class="icon-button" data-close aria-label="关闭">×</button></div>
+      <div class="panel-head">
+        <div>
+          <h2>凭证与登录</h2>
+          <p>凭证仅保存在本机，页面与 Agent 接口只展示脱敏状态。</p>
+        </div>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
       <div id="auth-cards" class="auth-cards"></div>
     </div>
   </dialog>
 
   <dialog id="runs-dialog" class="drawer">
     <div class="dialog-body">
-      <div class="panel-head"><div><h2>采集健康日志</h2><p>最近 50 条采集记录</p></div><button type="button" class="icon-button" data-close aria-label="关闭">×</button></div>
+      <div class="panel-head">
+        <div>
+          <h2>采集健康日志</h2>
+          <p>最近 50 条采集与写入记录</p>
+        </div>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
       <div id="run-items" class="run-items"></div>
     </div>
   </dialog>
 
   <dialog id="work-dialog" class="drawer">
     <div class="dialog-body">
-      <div class="panel-head"><div><div class="section-label">单作品曲线</div><h2 id="work-title"></h2></div><button type="button" class="icon-button" data-close aria-label="关闭">×</button></div>
-      <div class="toolbar work-toolbar"><label for="work-metric">指标</label><select id="work-metric">
-        <option value="engagement">累计互动</option><option value="views">播放</option><option value="likes">点赞</option>
-        <option value="comments">评论</option><option value="shares">转发</option><option value="collects">收藏</option><option value="danmaku">弹幕</option>
-      </select><a id="work-link" class="button" target="_blank" rel="noopener noreferrer" hidden>打开原作品 ↗</a></div>
+      <div class="panel-head">
+        <h2 id="work-title"></h2>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
+      <div class="toolbar work-toolbar">
+        <label for="work-metric">指标</label>
+        <select id="work-metric">
+          <option value="engagement">累计互动</option>
+          <option value="views">播放</option>
+          <option value="likes">点赞</option>
+          <option value="comments">评论</option>
+          <option value="shares">转发</option>
+          <option value="collects">收藏</option>
+          <option value="danmaku">弹幕</option>
+        </select>
+        <a id="work-link" class="button small" target="_blank" rel="noopener noreferrer" hidden>打开原作品 ↗</a>
+      </div>
       <div id="work-chart" class="chart-shell"></div>
       <div id="work-facts" class="work-facts"></div>
     </div>
   </dialog>
+
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

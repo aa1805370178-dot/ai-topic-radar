@@ -15,11 +15,19 @@ AI 热点雷达是面向 Agent 的长期流量分析工具，追踪 B站、微�
 
 - **仪表盘**支持按平台和指标查看曲线，从时间桶下钻到作品，并复制中文 Markdown 摘要。
 - **定时采样**支持设置话题周期与发现频率，通过仪表盘调度、Windows 计划任务或 macOS / Linux cron 积累数据。
-- **Agent 工具**通过标准 MCP 接入 Claude Code、Codex 和 Antigravity。DeepSeek Harness 可使用原生 DSH 插件。
+- **深度分析**以本地采样为线索，调用可选的本机 Agent 核验一手来源，保存报告和历史记录。
 
-## 一键安装
+## 三层安装
 
-需要 Python 3.11 或更新版本。在项目目录运行对应脚本，脚本会创建 `.venv`、安装依赖并迁移现有 SQLite 数据。已有数据继续通过同一个数据库访问。首次启动会创建默认的「AI 综合热点」话题。
+| 层级 | 需要准备 | 可用功能 |
+| --- | --- | --- |
+| **L1 基础看板（0 AI 依赖）** | Python 3.11+ 和浏览器 | 通过 `install.ps1` 或 `install.sh` 安装采样、曲线、作品和中文摘要。 |
+| **L2 前端一键深度分析（可选，自动探测本机 CLI）** | 已安装并登录的 Agent CLI，或自定义 stdin → stdout 命令 | 面板复用本机登录，生成 Markdown 报告。没有可用 CLI 时可一键复制分析 Prompt。 |
+| **L3 Agent 生态联动（可选插件）** | 支持插件或 MCP 的 Agent 客户端 | 可接入 MCP Server、`SKILL.md`、原生 DSH 插件或 WorkBuddy 自定义连接器。 |
+
+### L1 基础看板
+
+在项目目录运行对应脚本。安装脚本创建 `.venv`、安装 Python 依赖并迁移现有 SQLite 数据。首次启动会创建默认的「AI 综合热点」话题。
 
 **Windows PowerShell**
 
@@ -51,7 +59,13 @@ bash start_dashboard.sh
 
 Windows 任务名为 `Lux-AI-Topic-Radar-Tracker`，在当前用户已登录时运行。cron 使用当前用户的 crontab，输出写入 `data/cron.log`。在面板的「采集日志」可查看每个平台的运行情况。
 
-## 接入 Agent
+## L2 前端一键深度分析
+
+打开话题详情的「本机 Agent 深度分析」。面板自动检测 `agy`（Antigravity）、`codex`、`claude`、`dsh`（DeepSeek Harness）和 `codebuddy`（WorkBuddy / CodeBuddy）。CLI 的安装与登录在各工具内完成。选择时间范围和 Agent 后点击「深度分析」，报告和历史保存在本地 SQLite。
+
+在「自定义命令」中可以覆盖内置参数，也可以填写自定义 CLI。模板通过 UTF-8 stdin 接收提示词，通过 stdout 返回 Markdown。配置存放在本机 `data/agent_cli.json`，留空覆盖项即可恢复默认参数。没有可用 CLI 时，点击「复制分析 Prompt」，粘贴到常用的 Agent 或聊天工具即可继续核验。
+
+## L3 接入 Agent 生态
 
 | 客户端 | 快速开始 |
 | --- | --- |
@@ -59,10 +73,11 @@ Windows 任务名为 `Lux-AI-Topic-Radar-Tracker`，在当前用户已登录时�
 | Codex CLI | 在 `config.toml` 添加 `[mcp_servers.ai-topic-radar]`，指向虚拟环境的 Python |
 | Antigravity | 在 MCP 管理中添加 stdio 服务，或安装预打包插件 |
 | DeepSeek Harness | 使用 Node.js 22.5+，运行 `dsh plugin --profile web add <插件目录的绝对路径>` |
+| WorkBuddy / CodeBuddy | 在桌面端添加自定义 MCP 连接器，或运行 `codebuddy --mcp-config .mcp.json` |
 
 [MCP 与插件接入指南](docs/AGENT_SETUP.md)提供可复制的配置、技能安装和 DSH 自动启动示例。接入后可以询问「汇报过去 24 小时的领先平台、主要波峰和贡献作品，并说明哪些平台采样受限」。
 
-本地 API 提供 `GET /ping`、`GET /api/agent/summary?range=24h` 和 `GET /api/schedule`。MCP 使用 stdio，可直接运行 `python -m tracker.mcp_server` 或 `radar-cli mcp`。DSH 通过本地 HTTP 面板调用同一 API。
+本地 API 提供 `GET /ping`、`GET /api/agent/summary?range=24h` 和 `GET /api/schedule`。MCP 使用 stdio，可直接运行 `python -m tracker.mcp_server` 或 `radar-cli mcp`。原生 DSH 插件通过本地 HTTP 面板调用同一 API。
 
 ## 架构理念：采集与分析解耦（BYOD / 标准写入接口）
 

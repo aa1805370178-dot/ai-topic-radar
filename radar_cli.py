@@ -6,7 +6,8 @@ import sys
 from pathlib import Path
 
 from tracker import PLATFORMS
-from tracker.db import DEFAULT_DB, Database
+from tracker.analytics import aggregate_topic
+from tracker.db import DEFAULT_DB, Database, topic_row
 from tracker.scheduler import Scheduler
 from tracker.vault import BrowserLogin, Vault, VaultError
 
@@ -29,6 +30,7 @@ def main():
     run.add_argument("--due", action="store_true", help="只采集已到期的启用话题")
     commands.add_parser("mcp", help="启动 Agent MCP stdio 服务")
     commands.add_parser("migrate", help="无损导入旧库")
+    commands.add_parser("reaggregate", help="重算现有话题的小时和日曲线")
     add = commands.add_parser("add-topic", help="添加长期追踪话题")
     add.add_argument("name")
     add.add_argument("--keywords", nargs="+", required=True)
@@ -51,6 +53,14 @@ def main():
 
         uvicorn.run(create_app(db.path, autostart=not args.no_scheduler),
                     host="127.0.0.1", port=args.port, access_log=False)
+        return 0
+    if args.command == "reaggregate":
+        if not db.path.is_file():
+            parser.error("SQLite 数据库不存在")
+        with db.connect(write=True) as conn:
+            topics = [topic_row(row) for row in conn.execute("SELECT * FROM topics ORDER BY id")]
+            rows = sum(aggregate_topic(conn, topic, since=0) for topic in topics)
+        output({"topics": len(topics), "rows": rows})
         return 0
     vault = Vault(db.path.parent / "secrets.json")
     if args.command == "auth-status":

@@ -23,8 +23,10 @@ STORED = ("tracked_works", "new_works", "active_authors", "top_author_share",
           "total_views", "total_likes", "total_comments", "total_shares", "total_collects", "total_engagement",
           "delta_views", "delta_likes", "delta_comments", "delta_shares", "delta_collects", "delta_engagement",
           "board_best_rank", "board_max_heat", "normalized_index", "coverage")
-BASELINES = {"B站": (500, .025, 100_000), "微博": (250, .005, 1_000_000),
-             "抖音": (1000, .005, 1_000_000), "小红书": (180, .005, 100_000)}
+# Hourly topic activity scale, per-view weight, and board heat half-score.
+BASELINES = {"B站": (150, .025, 100_000), "微博": (100, .005, 1_000_000),
+             "抖音": (400, .005, 1_000_000), "小红书": (20, .005, 100_000)}
+INDEX_HALF_SCORE = 1.5
 
 
 def matches(text, topic):
@@ -74,14 +76,15 @@ def bucket_deltas(points, width, lower=0, upper=2**63-1, max_gap=MAX_GAP):
 
 def normalized_index(platform, row, width=HOUR):
     scale, views_weight, heat_scale = BASELINES[platform]
-    rate = (row["delta_engagement"] + views_weight * row["delta_views"]) / scale / max(1, width/HOUR)
+    hourly_activity = (row["delta_engagement"] + views_weight * row["delta_views"]) / max(1, width / HOUR)
+    score = math.log1p(hourly_activity / scale)
     rank = row["board_best_rank"]
     if rank:
-        rate += 0.8 / math.sqrt(rank)
+        score += 0.8 / math.sqrt(rank)
     heat = row["board_max_heat"]
     if heat:
-        rate += math.log1p(heat / heat_scale)
-    return round(-100 * math.expm1(-rate), 3)
+        score += heat / (heat + heat_scale)
+    return 100 * score / (score + INDEX_HALF_SCORE)
 
 
 def empty_bucket(platform, ts):

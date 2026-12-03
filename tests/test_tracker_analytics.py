@@ -1,11 +1,15 @@
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from tracker import METRICS, engagement
+from radar import SCHEMA as LEGACY_SCHEMA
+from tracker import METRICS, PLATFORMS, ROOT, engagement
 from tracker.adapters.base import BoardEntry, MetricPoint, NormalizedWork
 from tracker.analytics import (MAX_GAP, aggregate_topic, bucket_deltas, counter_deltas, curves,
-                               detect_peaks, list_works, normalized_index, topic_summary)
+                               detect_peaks, empty_bucket, list_works, normalized_index, topic_summary)
 from tracker.db import DAY, HOUR, Database
 
 
@@ -52,17 +56,91 @@ class TrackerAnalyticsTests(unittest.TestCase):
                 result = curves(conn, topic, "all", "day", "delta_comments", ["B站"])
                 self.assertEqual([p["value"] for p in result["series"]["B站"]], [1]*7+[0])
 
-    def test_index_bounds_platform_scales_and_peaks(self):
-        quiet = {"delta_engagement": 0, "delta_views": 0, "board_max_heat": None, "board_best_rank": None}
-        self.assertEqual(normalized_index("微博", quiet), 0)
-        signal = quiet | {"delta_engagement": 100, "delta_views": 200}
-        values = {name: normalized_index(name, signal) for name in ("B站", "微博", "抖音", "小红书")}
-        self.assertTrue(all(0 < value < 100 for value in values.values()))
-        self.assertGreater(len(set(values.values())), 1)
-        self.assertGreater(normalized_index("微博", quiet | {"board_max_heat": 200, "board_best_rank": 1}), 0)
-        self.assertEqual(normalized_index("抖音", quiet | {"delta_engagement": 10**10}), 100)
+    def test_index_strictly_increases_with_activity(self):
+        for platform in PLATFORMS:
+            with self.subTest(platform=platform):
+                quiet = empty_bucket(platform, 0)
+                self.assertEqual(normalized_index(platform, quiet), 0.0)
+                for field in ("delta_engagement", "delta_views"):
+                    values = [normalized_index(platform, quiet | {field: 100 * multiplier})
+                              for multiplier in (1, 10, 100, 1000, 10**10)]
+                    self.assertTrue(0 < values[0] < values[1] < values[2] < values[3] < values[4] < 100)
+        hourly = empty_bucket("B站", 0) | {"delta_engagement": 100, "delta_views": 200}
+        daily = hourly | {"delta_engagement": 2400, "delta_views": 4800}
+        self.assertEqual(normalized_index("B站", hourly), normalized_index("B站", daily, DAY))
+        self.assertNotEqual(normalized_index("B站", hourly), normalized_index("微博", hourly))
+
+    def test_index_increases_with_better_rank_and_higher_heat(self):
+        quiet = empty_bucket("微博", 0)
+        ranks = [normalized_index("微博", quiet | {"board_best_rank": rank}) for rank in (50, 10, 1)]
+        heats = [normalized_index("微博", quiet | {"board_max_heat": heat}) for heat in (100, 100_000, 10**10)]
+        self.assertTrue(0 < ranks[0] < ranks[1] < ranks[2] < 100)
+        self.assertTrue(0 < heats[0] < heats[1] < heats[2] < 100)
+
+    def test_index_separates_real_topic_activity(self):
+        bilibili = empty_bucket("B站", 0)
+        peak = normalized_index("B站", bilibili | {"delta_engagement": 10439, "delta_views": 122983})
+        drop = normalized_index("B站", bilibili | {"delta_engagement": 2714, "delta_views": 31216})
+        quiet = normalized_index("B站", bilibili | {"delta_engagement": 105})
+        self.assertLess(peak, 95)
+        self.assertGreaterEqual(peak - drop, 5)
+        self.assertGreaterEqual(drop - quiet, 5)
+
+        weibo = empty_bucket("微博", 0)
+        peak = normalized_index("微博", weibo | {"delta_engagement": 744.7, "board_best_rank": 12,
+                                                 "board_max_heat": 292584})
+        drop = normalized_index("微博", weibo | {"delta_engagement": 224.3, "board_best_rank": 13,
+                                                 "board_max_heat": 457815})
+        board_only = normalized_index("微博", weibo | {"board_best_rank": 10, "board_max_heat": 277620})
+        self.assertLess(peak, 95)
+        self.assertGreaterEqual(peak - drop, 5)
+        self.assertGreaterEqual(drop - board_only, 5)
+
+        xiaohongshu = empty_bucket("小红书", 0)
+        high = normalized_index("小红书", xiaohongshu | {"delta_engagement": 13})
+        low = normalized_index("小红书", xiaohongshu | {"delta_engagement": 4.9})
+        self.assertGreaterEqual(low, 10)
+        self.assertGreaterEqual(high - low, 5)
+
+    def test_detect_peaks(self):
         peaks = detect_peaks({"微博": [{"ts": i, "value": v} for i, v in enumerate([1, 6, 6, 2, 4, 2])]})
         self.assertEqual([peak["ts"] for peak in peaks], [1, 4])
+
+    def test_reaggregate_cli_rebuilds_all_topics_without_importing_legacy_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = Database(Path(folder) / "test.sqlite")
+            db.initialize()
+            start = 100 * DAY
+            active = db.topics()[0]
+            archived = db.create_topic(name="Archived", keywords=["AI"], platforms=["B站"], status="archived")
+            with db.connect(write=True) as conn:
+                work = NormalizedWork("B站", "work", "AI video", "")
+                db.attach(conn, active["id"], work, start)
+                db.attach(conn, archived["id"], work, start)
+                db.store_metric(conn, "B站", "work", start, MetricPoint(likes=0), "public")
+                db.store_metric(conn, "B站", "work", start + HOUR, MetricPoint(likes=10439), "public")
+                for topic in (active, archived):
+                    aggregate_topic(conn, topic)
+                conn.execute("UPDATE topic_timeseries SET normalized_index=100")
+            # Add unimported legacy data after tracker initialization.
+            with db.connect(write=True) as conn:
+                conn.executescript(LEGACY_SCHEMA)
+                conn.execute("INSERT INTO samples VALUES (?,?,?,?)", ("B站", "work", start + 2 * HOUR, 50))
+
+            result = subprocess.run([sys.executable, str(ROOT / "radar_cli.py"), "--db", str(db.path), "reaggregate"],
+                                    capture_output=True, encoding="utf-8", timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"topics": 2, "rows": 6})
+            with db.connect() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM work_metrics").fetchone()[0], 2)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 1)
+                for topic in (active, archived):
+                    rows = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=?
+                                           ORDER BY granularity, bucket_ts""", (topic["id"],)).fetchall()
+                    self.assertEqual([row["granularity"] for row in rows], ["day", "hour", "hour"])
+                    for row in rows:
+                        width = DAY if row["granularity"] == "day" else HOUR
+                        self.assertEqual(row["normalized_index"], normalized_index("B站", row, width))
 
     def test_hour_day_raw_and_drilldown_match_metric_inputs(self):
         with tempfile.TemporaryDirectory() as folder:

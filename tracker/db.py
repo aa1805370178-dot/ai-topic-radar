@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS collector_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     topic_id INTEGER,
     platform TEXT NOT NULL,
-    stage TEXT NOT NULL,                  -- discover | resample | board | aggregate
+    stage TEXT NOT NULL,                  -- discover | resample | board | aggregate | ingest
     adapter TEXT NOT NULL,
     started_at INTEGER NOT NULL,
     finished_at INTEGER NOT NULL,
@@ -149,8 +149,8 @@ def safe_url(value):
     """Store a display URL without query credentials, fragments or user information."""
     try:
         uri = urlsplit(value or "")
-        if uri.scheme in ("http", "https") and uri.hostname and not uri.username and not uri.password:
-            return urlunsplit((uri.scheme, uri.hostname, uri.path, "", ""))
+        if uri.scheme in ("http", "https") and uri.hostname and uri.username is None and uri.password is None:
+            return urlunsplit((uri.scheme, uri.netloc.lower(), uri.path, "", ""))
     except ValueError:
         pass
     return ""
@@ -234,7 +234,7 @@ class Database:
         with self.connect(write=True) as conn:
             return bool(conn.execute("DELETE FROM topics WHERE id=?", (topic_id,)).rowcount)
 
-    def attach(self, conn, topic_id, work, ts, *, pinned=False):
+    def attach(self, conn, topic_id, work, ts, *, pinned=False, source=None):
         conn.execute("""INSERT INTO tracked_works
             (platform,work_id,author,title,url,published,first_seen,last_seen,locator) VALUES (?,?,?,?,?,?,?,?,?)
             ON CONFLICT(platform,work_id) DO UPDATE SET
@@ -249,12 +249,13 @@ class Database:
              work.published, ts, ts, work.locator))
         conn.execute("""INSERT INTO topic_works(topic_id,platform,work_id,source,pinned,added_at) VALUES (?,?,?,?,?,?)
             ON CONFLICT(topic_id,platform,work_id) DO UPDATE SET pinned=MAX(topic_works.pinned,excluded.pinned),
-            source=CASE WHEN excluded.pinned THEN 'manual_pin' ELSE topic_works.source END""",
-            (topic_id, work.platform, work.work_id, "manual_pin" if pinned else "discovery", int(pinned), ts))
+            source=CASE WHEN ? OR excluded.pinned THEN excluded.source ELSE topic_works.source END""",
+            (topic_id, work.platform, work.work_id, source or ("manual_pin" if pinned else "discovery"),
+             int(pinned), ts, source is not None))
 
-    def store_metric(self, conn, platform, work_id, ts, point, source):
+    def store_metric(self, conn, platform, work_id, ts, point, source, *, allow_empty=False):
         values = {key: getattr(point, key) for key in METRICS}
-        if all(value is None for value in values.values()):
+        if not allow_empty and all(value is None for value in values.values()):
             return False
         # Two topics can observe the same work in the same second. Keep complementary counters.
         previous = conn.execute("SELECT * FROM work_metrics WHERE platform=? AND work_id=? AND ts=?",
@@ -332,17 +333,45 @@ class Database:
 
     def save_boards(self, entries):
         with self.connect(write=True) as conn:
-            conn.executemany("""INSERT INTO board_snapshots VALUES (?,?,?,?,?,?,?)
-                ON CONFLICT DO UPDATE SET rank=excluded.rank,heat=COALESCE(excluded.heat,board_snapshots.heat),
-                url=excluded.url""",
-                [(r.platform, r.board, r.ts, r.title, r.rank, r.heat, safe_url(r.url)) for r in entries])
+            self._store_boards(conn, entries)
+
+    def _store_boards(self, conn, entries):
+        conn.executemany("""INSERT INTO board_snapshots VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT DO UPDATE SET rank=excluded.rank,heat=COALESCE(excluded.heat,board_snapshots.heat),
+            url=excluded.url""",
+            [(r.platform, r.board, r.ts, r.title, r.rank, r.heat, safe_url(r.url)) for r in entries])
 
     def log_run(self, topic_id, platform, stage, adapter, started_at, ok, found, sampled, auth_status, message):
         with self.connect(write=True) as conn:
-            conn.execute("""INSERT INTO collector_runs(topic_id,platform,stage,adapter,started_at,finished_at,
-                ok,items_found,items_sampled,auth_status,message) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (topic_id, platform, stage, adapter, started_at, now_ts(), int(ok), found, sampled,
-                 auth_status, message))
+            self._insert_run(conn, topic_id, platform, stage, adapter, started_at, ok, found,
+                             sampled, auth_status, message)
+
+    def _insert_run(self, conn, topic_id, platform, stage, adapter, started_at, ok, found, sampled,
+                    auth_status, message):
+        conn.execute("""INSERT INTO collector_runs(topic_id,platform,stage,adapter,started_at,finished_at,
+            ok,items_found,items_sampled,auth_status,message) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (topic_id, platform, stage, adapter, started_at, now_ts(), int(ok), found, sampled, auth_status, message))
+
+    def ingest(self, topic_id, source, works, boards, started_at):
+        from .analytics import aggregate_topic, ingest_work_start
+
+        with self.connect(write=True) as conn:
+            topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+            if topic is None:
+                return None
+            since = min([ts for _, ts, _ in works] + [entry.ts for entry in boards])
+            metrics_written = 0
+            for work, ts, pin in sorted(works, key=lambda entry: entry[1]):
+                since = min(since, ingest_work_start(conn, topic, work, ts, source))
+                self.attach(conn, topic_id, work, ts, pinned=pin, source=source)
+                metrics_written += self.store_metric(conn, work.platform, work.work_id, ts, work.metrics,
+                                                     f"ingest:{source}", allow_empty=True)
+            self._store_boards(conn, boards)
+            rows = aggregate_topic(conn, topic, since)
+            self._insert_run(conn, topic_id, "全部", "ingest", source, started_at, True,
+                             len(works) + len(boards), metrics_written, "", f"更新 {rows} 个小时／日桶")
+            return {"topic_id": topic_id, "source": source, "works_ingested": len(works),
+                    "metrics_written": metrics_written, "boards_ingested": len(boards), "timeseries_updated": rows}
 
     def runs(self, limit=50):
         with self.connect() as conn:

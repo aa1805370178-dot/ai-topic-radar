@@ -169,6 +169,23 @@ def calculate_buckets(conn, topic, granularity, lower=0, upper=2**63-1, platform
     return sorted(buckets.values(), key=lambda row: (row["bucket_ts"], row["platform"]))
 
 
+def ingest_work_start(conn, topic, work, ts, source):
+    current = conn.execute("""SELECT w.author,tw.added_at,tw.source FROM topic_works tw
+        JOIN tracked_works w USING(platform,work_id) WHERE tw.topic_id=? AND tw.platform=? AND tw.work_id=?""",
+        (topic["id"], work.platform, work.work_id)).fetchone()
+    # Linking a known work or changing its author can affect every historical bucket.
+    lower = 0
+    if current is not None and (not work.author or work.author == current["author"]):
+        # A new point can change increments spread from an earlier observation.
+        lower = max(0, ts - topic_max_gap(topic))
+    previous_ts = conn.execute("""SELECT MIN(ts) FROM work_metrics
+        WHERE platform=? AND work_id=? AND ts>=? AND ts<?""", (work.platform, work.work_id, lower, ts)).fetchone()[0]
+    start = ts if previous_ts is None else previous_ts
+    if current is not None and current["source"] != source and "discovery" in (current["source"], source):
+        start = min(start, current["added_at"])
+    return start
+
+
 def aggregate_topic(conn, topic, since=0):
     columns = ",".join(STORED)
     values = ",".join("?" for _ in range(len(STORED)+4))

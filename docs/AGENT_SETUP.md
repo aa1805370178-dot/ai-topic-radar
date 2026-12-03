@@ -129,6 +129,7 @@ macOS / Linux 把第一个参数替换为 `/home/you/ai-topic-radar/.venv/bin/py
 | `radar_list_topics` | 列出话题 ID、关键词、启用状态和采样周期。DSH 可用 `radar_manage_topic(action="list")`。 |
 | `radar_manage_topic` | `create` 需要 `name`、`keywords`，`update` 和 `delete` 需要 `topic_id`。 |
 | `radar_pin_work` | 在 MCP 中用作品链接加入指定话题的钉选池。 |
+| `radar_ingest_metrics` | 在 MCP 或 DSH 中将上游工具提供的累计作品指标或榜单快照写入指定话题，并更新曲线。 |
 | `radar_run_sample` | 为指定话题或全部启用话题提交采样任务。MCP 提交的手动任务在当前 MCP 进程中执行。 |
 | `radar_schedule_status` | 查看下次检查、话题周期、活跃任务、近期采集摘要及系统任务。MCP 优先读取使用同一数据库的面板调度状态。 |
 | `radar_auth_status` | 查看凭证字段掩码和验证状态。 |
@@ -138,3 +139,33 @@ MCP 提供资源 `radar://overview`、`radar://summary/24h` 与提示模板 `dai
 时间戳是 Unix 秒。摘要的 24 小时和 7 天采用小时桶，30 天和全部历史采用 UTC 日桶。平台的 `normalized_index` 是有记录时间桶的平均热度，领先平台按各桶指数之和判断。榜单排名取最好名次，热度取最高值。作者占比表示窗口内拥有最多活跃作品的作者所占份额。平台未提供的数据用 `null` 表示。新建话题需要多轮采样来形成增长序列。
 
 需要手动控制面板的定时任务时，向 `POST /api/schedule` 发送 `{"action":"start"}`、`{"action":"stop"}` 或 `{"action":"run_now"}`。加上 `topic_id` 后，`start` 和 `stop` 切换该话题的采样状态，`run_now` 对指定话题立即排队。指定话题时可同时传 `interval_minutes`。不传话题时，`start` 和 `stop` 控制面板调度器，`run_now` 对全部启用话题排队。已开始的采样可继续完成，系统任务可在 Windows 或 cron 中管理。
+
+## 写入外部观测
+
+抖音开放平台的热点榜（`hotsearch`）权限通常需要企业主体认证和应用审批。个人用户可使用公开热榜、手动钉选作品 URL、使用 TikHub，或把已有观测通过 `POST /api/topics/{id}/ingest` 或 `radar_ingest_metrics` 写入。[凭证与权限说明](CREDENTIALS.md#抖音)
+
+先用 `radar_list_topics` 查目标话题 ID，DSH 用 `radar_manage_topic(action="list")`。再把任意上游工具或 MCP 返回的观测转换为以下参数，调用 `radar_ingest_metrics`。直接调用 REST 时把 `topic_id` 放在路径里，其余字段放入请求 JSON。
+
+```json
+{
+  "topic_id": 1,
+  "source": "upstream-tool",
+  "works": [
+    {"platform": "B站", "title": "AI 示例作品", "url": "https://www.bilibili.com/video/BV1Ab411c7ZZ",
+     "ts": 1785585600, "views": 1200, "likes": 80}
+  ],
+  "boards": [
+    {"platform": "微博", "board": "实时热搜", "title": "人工智能新动态", "rank": 3, "heat": 40000,
+     "ts": 1785585600}
+  ]
+}
+```
+
+- `source` 是最长 64 字符的来源名称。MCP 默认 `mcp_ingest`，REST 和 DSH 默认 `external`。
+- `works` 与 `boards` 各最多 200 条，至少提供一条记录。平台为 `B站`、`微博`、`抖音` 或 `小红书`。
+- 作品需提供 `title`，并提供 `work_id` 或可识别的作品 `url`。只提供 ID 时自动生成链接。可填写 `author`、`published` 和 `pin`，其中 `pin: true` 会保留该作品的钉选状态。
+- 作品指标 `views`、`likes`、`comments`、`shares`、`collects`、`danmaku` 都是观测时的累计非负整数。上游未返回的字段直接省略。只提供作品元数据时会记录一个计数缺失的观测。
+- 榜单需提供 `title` 和正整数 `rank`，可添加非负整数 `heat` 与 `url`。省略 `board` 时使用「外部热榜」。榜单按话题关键词和排除词匹配。话题曲线仅显示启用的平台。
+- `ts` 与 `published` 使用 Unix 秒，`ts` 省略时用接收时间。多次上报同一作品时沿用其标识并填写各自的观测时间。入库时移除 URL 的查询参数与片段。
+
+REST 请求校验失败返回 HTTP 422，话题不存在返回 HTTP 404。成功后返回 `topic_id`、`source`、`works_ingested`、`metrics_written`、`boards_ingested` 和 `timeseries_updated`，其中 `timeseries_updated` 是本次写入的小时和日时间桶行数。调用 `radar_topic_curves` 可查看写入后的曲线。

@@ -64,6 +64,50 @@ Windows 任务名为 `Lux-AI-Topic-Radar-Tracker`，在当前用户已登录时�
 
 本地 API 提供 `GET /ping`、`GET /api/agent/summary?range=24h` 和 `GET /api/schedule`。MCP 使用 stdio，可直接运行 `python -m tracker.mcp_server` 或 `radar-cli mcp`。DSH 通过本地 HTTP 面板调用同一 API。
 
+## 架构理念：采集与分析解耦（BYOD / 标准写入接口）
+
+AI 热点雷达把本地 SQLite 作为长期时序引擎和 Agent 的跨会话记忆。平台接口与风控策略会变动，依赖反爬对抗的采集器很容易失效。采用 BYOD 后，你可以自行选择、替换或升级有权使用的采集来源，雷达负责保存结构化观测、聚合曲线和生成摘要。
+
+```text
+[External APIs / board snapshots / local collectors / Agent tools]
+                              |
+                              v
+[POST /api/topics/{id}/ingest or radar_ingest_metrics (MCP / DSH)]
+                              |
+                              v
+[Local SQLite: works, counters, boards, audit log, hour/day series]
+                              |
+                              v
+[Dashboard curves / Agent summaries and long-term history]
+```
+
+启动本地面板后，把下面的 JSON 保存为 UTF-8 的 `ingest.json`，将命令中的 `1` 替换为目标话题 ID。
+
+```json
+{
+  "source": "my-collector",
+  "works": [
+    {"platform": "B站", "work_id": "BV1Ab411c7ZZ", "title": "AI 示例作品", "views": 1200, "likes": 80}
+  ]
+}
+```
+
+```bash
+curl http://127.0.0.1:8765/api/topics/1/ingest -H "Content-Type: application/json" --data-binary "@ingest.json"
+```
+
+用 `works` 写入累计指标，用 `boards` 写入榜单快照，每种最多 200 条。省略 `ts` 时用接收时间，回填时传入观测时间的 Unix 秒。同一作品的首条记录建立基线，后续观测用于计算增量。要在话题曲线中查看写入的数据，请启用对应平台。榜单标题还需符合话题关键词和排除词。[写入字段与 Agent 示例](docs/AGENT_SETUP.md#写入外部观测)
+
+## 其他可选数据与消息来源
+
+用户可在遵守目标平台服务条款、`robots.txt` 和各项目独立许可的前提下，自行接入以下来源。
+
+1. **官方开放平台**。使用微博开放平台获批的数据能力，或通过抖音开放平台已获授权的企业应用获取数据。抖音权限取决于应用类型与审批结果。[微博开放平台](https://open.weibo.com/) · [抖音热点视频能力](https://developer.open-douyin.com/capacity-center-page/capacity-detail/7180573594794065975)
+2. **公开热榜快照与榜单聚合源**。将公开 JSON 中的标题、排名和可选热度转换为 `boards`。[hot-search-crawler](https://github.com/solarhell/hot-search-crawler)
+3. **第三方数据聚合网关**。通过 TikHub 等按量计费的 API 获取获准使用的指标，再转换为 `works` 或 `boards`。[TikHub 计费说明](https://tikhub.io/pricing)
+4. **本地自部署开源工具**。可单独部署 Apache-2.0 许可的 `Douyin_TikTok_Download_API` 或 `f2`，用 `POST /api/topics/{id}/ingest` 推送结构化指标。`MediaCrawler` 采用非商业学习使用许可，本 MIT 仓库不合入其代码，用户可自行按其许可使用。[Douyin_TikTok_Download_API 许可证](https://github.com/Evil0ctal/Douyin_TikTok_Download_API/blob/main/LICENSE) · [f2 许可证](https://github.com/Johnserf-Seed/f2/blob/v0.0.1.8-pw3/LICENSE) · [MediaCrawler 许可证](https://github.com/NanmiCoder/MediaCrawler/blob/main/LICENSE)
+5. **上游 Agent / MCP 串联**。Claude Code、Codex、Antigravity 和 DSH 可以把其他工具返回的流量数据交给 `radar_ingest_metrics`，在雷达中形成长期曲线。[Agent 接入指南](docs/AGENT_SETUP.md)
+
 ## 数据和许可
 
 在源码目录运行时，数据库、凭证、日志和隔离浏览器配置位于 `data/`。通过 wheel 安装的命令默认写入用户目录 `~/.ai-topic-radar/data/`。所有工具的凭证状态只返回配置情况和掩码。

@@ -11,6 +11,39 @@ const metrics = ['normalized_index', 'delta_engagement', 'total_engagement',
 const topicId = { type: 'integer', minimum: 1, description: 'Local radar topic ID.' }
 const options = values => ({ type: 'string', enum: values })
 const platformList = { type: 'array', minItems: 1, maxItems: 4, items: options(platforms) }
+const ingestInteger = { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER }
+const ingestFields = {
+  platform: options(platforms),
+  title: { type: 'string', minLength: 1 },
+  url: { type: 'string', description: 'HTTP or HTTPS URL.' },
+  ts: { ...ingestInteger, description: 'Observation time in Unix seconds. Defaults to the current time.' },
+}
+const workObservations = {
+  type: 'array', maxItems: 200, items: {
+    type: 'object', additionalProperties: false, required: ['platform', 'title'],
+    anyOf: [{ required: ['work_id'] }, { required: ['url'] }],
+    properties: {
+      ...ingestFields,
+      work_id: { type: 'string', minLength: 1, description: 'Can be omitted with a recognizable work URL.' },
+      author: { type: 'string', default: '' },
+      published: { ...ingestInteger, default: 0, description: 'Publication time in Unix seconds.' },
+      views: ingestInteger, likes: ingestInteger, comments: ingestInteger, shares: ingestInteger,
+      collects: ingestInteger, danmaku: ingestInteger,
+      pin: { type: 'boolean', default: false },
+    },
+  },
+}
+const boardObservations = {
+  type: 'array', maxItems: 200, items: {
+    type: 'object', additionalProperties: false, required: ['platform', 'title', 'rank'],
+    properties: {
+      ...ingestFields,
+      board: { type: 'string', default: '外部热榜' },
+      rank: { ...ingestInteger, minimum: 1 },
+      heat: ingestInteger,
+    },
+  },
+}
 
 function configOf(config) {
   const url = new URL(config.url ?? 'http://127.0.0.1:8765')
@@ -120,9 +153,9 @@ export function apply(ctx, rawConfig = {}) {
     schema: { type: 'object', additionalProperties: true },
     render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
   }
-  function register(name, description, properties, required, handler) {
+  function register(name, description, properties, required, handler, schema = {}) {
     ctx.tools.register({
-      name, description, parameters: { type: 'object', additionalProperties: false, properties, required },
+      name, description, parameters: { type: 'object', additionalProperties: false, properties, required, ...schema },
       output,
       timeoutMs: Math.ceil(config.startSeconds * 1000) + 35000,
       execute: async (args, exec) => handler(args ?? {}, exec?.signal),
@@ -167,6 +200,15 @@ export function apply(ctx, rawConfig = {}) {
         default:
           throw new Error('Choose list, create, update or delete.')
       }
+    })
+
+  register('radar_ingest_metrics', 'Write external cumulative counters or board snapshots to a local topic.',
+    { topic_id: topicId, works: workObservations, boards: boardObservations,
+      source: { type: 'string', maxLength: 64, default: 'external', description: 'External collector name.' } },
+    ['topic_id'], (args, signal) => request(`${topicPath(args.topic_id)}/ingest`, {
+      method: 'POST', body: { source: args.source, works: args.works, boards: args.boards }, signal,
+    }), {
+      anyOf: ['works', 'boards'].map(key => ({ required: [key], properties: { [key]: { minItems: 1 } } })),
     })
 
   register('radar_run_sample', 'Queue a sampling round for one topic or all active topics.',

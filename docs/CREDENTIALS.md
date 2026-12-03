@@ -47,6 +47,10 @@
 
 **可选的开放 API**
 
+抖音开放平台的热点榜（`hotsearch`）权限通常要求企业主体认证及应用审批，具体以应用控制台为准。平台已公告停止移动和网站应用新申请这项权限，并分批回收已开通的权限。[主体认证要求](https://developer.open-douyin.com/docs/resource/zh-CN/developer/join/join-into-developer-platform) · [热点数据权限调整公告](https://developer.open-douyin.com/forum/bulletin/post/672d828be9f6234d658c8dd2)
+
+个人用户可使用公开热榜、在面板中手动钉选作品 URL，或使用 TikHub。已有合规来源的指标可以通过 `POST /api/topics/{id}/ingest` 或 Agent 工具 `radar_ingest_metrics` 写入，无需为写入配置抖音凭证。[外部写入说明](AGENT_SETUP.md#写入外部观测)
+
 1. 在抖音开放平台完成开发者注册，创建支持目标能力的应用。
 2. 在「控制台 → 设置 → 应用信息 → 应用基础信息」复制 **Client Key** 和 **Client Secret**，并在控制台申请对应的热点榜与热点关联视频接口权限。[抖音开放平台通用参数](https://developer.open-douyin.com/docs/resource/zh-CN/dop/develop/openapi/common-params)
 3. 在面板把 `client_key` 填入 **App ID**，把 `client_secret` 填入 **App Secret**。雷达通过应用凭证获取服务端令牌。部分权限需要平台审批，开放接口的数据覆盖也因应用而异。[应用授权调用凭证](https://developer.open-douyin.com/docs/resource/zh-CN/mini-app/develop/server/basic-abilities/interface-request-credential/non-user-authorization/get-client_token)

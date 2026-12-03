@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "AI Topic Radar",
-    "description": "Read traffic trends and manage sampling on your local AI Topic Radar dashboard."
+    "description": "Read traffic trends, manage sampling, and ingest external metrics and board snapshots into your local radar."
   }
 }

@@ -7,7 +7,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tracker.db import Database
+from tracker.db import HOUR, Database, now_ts
 from tracker.vault import Vault
 
 
@@ -27,7 +27,7 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.initialize()).serverInfo.name, "ai-topic-radar")
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 self.assertEqual(set(tools), {"radar_traffic_summary", "radar_topic_curves", "radar_list_topics",
-                                             "radar_manage_topic", "radar_pin_work", "radar_run_sample",
+                                             "radar_manage_topic", "radar_pin_work", "radar_ingest_metrics", "radar_run_sample",
                                              "radar_schedule_status", "radar_auth_status"})
                 self.assertNotIn("ctx", tools["radar_traffic_summary"].inputSchema["properties"])
 
@@ -50,6 +50,27 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 summary = await call("traffic_summary", topic_id=topic_id)
                 self.assertEqual(summary["topics"][0]["trend_phase"], "quiet")
                 self.assertIn("24 小时", summary["markdown"])
+
+                ts = now_ts() - 2 * HOUR
+                work = {"platform": "B站", "work_id": "BV1Ab411c7ZZ", "title": "人工智能作品"}
+                board = {"platform": "B站", "title": "人工智能热点", "ts": ts, "rank": 2}
+                ingest = await call("ingest_metrics", topic_id=topic_id, boards=[board],
+                                    works=[work | {"comments": 2, "ts": ts},
+                                           work | {"comments": 5, "ts": ts + HOUR}])
+                self.assertEqual(ingest["source"], "mcp_ingest")
+                self.assertEqual((ingest["works_ingested"], ingest["metrics_written"], ingest["boards_ingested"]),
+                                 (2, 2, 1))
+                self.assertGreater(ingest["timeseries_updated"], 0)
+                curve = await call("topic_curves", topic_id=topic_id, metric="delta_comments", granularity="raw")
+                self.assertEqual(curve["series"]["B站"], [{"ts": ts, "value": 0}, {"ts": ts + HOUR, "value": 3}])
+                for arguments in ({}, {"works": [work | {"views": "4"}]}, {"works": [], "boards": []}):
+                    result = await client.call_tool("radar_ingest_metrics", {"topic_id": topic_id} | arguments)
+                    self.assertTrue(result.isError)
+                with db.connect() as conn:
+                    samples = conn.execute("SELECT raw_source FROM work_metrics ORDER BY ts").fetchall()
+                    self.assertEqual([row[0] for row in samples], ["ingest:mcp_ingest"] * 2)
+                self.assertEqual(db.runs()[0]["adapter"], "mcp_ingest")
+
                 self.assertEqual((await call("auth_status"))["tikhub"]["masked_preview"], "token=***")
                 self.assertEqual((await call("schedule_status", limit_runs=1))["active_topics"], 0)
                 self.assertEqual(await call("run_sample"), {"tasks": []})

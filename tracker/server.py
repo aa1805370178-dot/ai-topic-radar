@@ -5,17 +5,19 @@ import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import PLATFORMS, ROOT, VERSION
 from .adapters import verify_credentials
-from .adapters.base import parse_work_url
+from .adapters.base import BoardEntry, MetricPoint, NormalizedWork, clean_text, parse_work_url, work_url
 from .analytics import agent_digest, agent_topic_summary, aggregate_topic, curves, list_works, topic_summary
 from .db import DEFAULT_DB, Database, now_ts, topic_row
 from .scheduler import Scheduler
@@ -68,6 +70,110 @@ class TopicPatch(TopicInput):
 
 class PinInput(StrictModel):
     url: str = Field(min_length=1, max_length=4096)
+
+
+def ingest_url(value):
+    if not value.lower().startswith(("http://", "https://")) or any(
+            char.isspace() or ord(char) < 32 or char == "\\" for char in value):
+        raise ValueError("请输入有效的 HTTP 或 HTTPS 链接")
+    parsed = urlsplit(value)
+    _ = parsed.port  # Validate the port when present.
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError("链接需要主机且不能包含凭证")
+    return value
+
+
+IngestURL = Annotated[str, AfterValidator(ingest_url)]
+IngestSource = Annotated[str, Field(max_length=64)]
+IngestTitle = Annotated[str, Field(min_length=1)]
+IngestInt = Annotated[int, Field(ge=0, le=2**53-1)]
+OptionalIngestInt = IngestInt | SkipJsonSchema[None]
+
+
+class IngestModel(StrictModel):
+    model_config = ConfigDict(strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null(cls, data):
+        if isinstance(data, dict) and any(value is None for value in data.values()):
+            raise ValueError("字段不能为空")
+        return data
+
+
+class IngestWork(IngestModel):
+    model_config = ConfigDict(json_schema_extra={"anyOf": [{"required": ["work_id"]}, {"required": ["url"]}]})
+
+    platform: Platform
+    work_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | SkipJsonSchema[None] = None
+    title: IngestTitle
+    url: IngestURL | SkipJsonSchema[None] = None
+    author: str = ""
+    published: IngestInt = 0
+    ts: OptionalIngestInt = None
+    views: OptionalIngestInt = None
+    likes: OptionalIngestInt = None
+    comments: OptionalIngestInt = None
+    shares: OptionalIngestInt = None
+    collects: OptionalIngestInt = None
+    danmaku: OptionalIngestInt = None
+    pin: bool = False
+
+
+class IngestBoard(IngestModel):
+    platform: Platform
+    board: str = "外部热榜"
+    title: IngestTitle
+    rank: Annotated[int, Field(ge=1, le=2**53-1)]
+    heat: OptionalIngestInt = None
+    url: IngestURL | SkipJsonSchema[None] = None
+    ts: OptionalIngestInt = None
+
+
+IngestWorks = Annotated[list[IngestWork], Field(max_length=200)]
+IngestBoards = Annotated[list[IngestBoard], Field(max_length=200)]
+
+
+class IngestInput(IngestModel):
+    model_config = ConfigDict(json_schema_extra={"anyOf": [
+        {"required": [field], "properties": {field: {"minItems": 1}}} for field in ("works", "boards")
+    ]})
+
+    source: IngestSource = "external"
+    works: IngestWorks = Field(default_factory=list)
+    boards: IngestBoards = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def require_entries(self):
+        if not self.works and not self.boards:
+            raise ValueError("请至少提供一条作品或榜单记录")
+        return self
+
+
+def ingest_title(value):
+    title = clean_text(value)
+    if not title:
+        raise ValueError("标题不能为空")
+    return title
+
+
+def normalize_ingest_work(entry, now):
+    key = entry.work_id
+    url = entry.url
+    if key is None:
+        if url is None:
+            raise ValueError("作品需要 work_id 或可识别的作品链接")
+        # The share-link parser only resolves HTTPS. Use HTTPS for ID lookup.
+        parsed = parse_work_url(urlunsplit(urlsplit(url)._replace(scheme="https")))
+        if parsed.platform != entry.platform:
+            raise ValueError("作品链接与平台不匹配")
+        key = parsed.work_id
+    work = NormalizedWork(entry.platform, key, ingest_title(entry.title),
+                          url or work_url(entry.platform, quote(key, safe="")),
+                          author=clean_text(entry.author), published=entry.published,
+                          metrics=MetricPoint(entry.views, entry.likes, entry.comments, entry.shares,
+                                              entry.collects, entry.danmaku))
+    return work, now if entry.ts is None else entry.ts, entry.pin
 
 
 class CredentialsInput(StrictModel):
@@ -343,6 +449,24 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     def sample(topic_id: int):
         get_topic(topic_id)
         return app.state.scheduler.trigger(topic_id)
+
+    @app.post("/api/topics/{topic_id}/ingest")
+    def ingest(topic_id: int, body: IngestInput):
+        if not 0 < topic_id < 2**63:
+            raise HTTPException(404, "话题不存在")
+        get_topic(topic_id)
+        now = now_ts()
+        try:
+            works = [normalize_ingest_work(entry, now) for entry in body.works]
+            boards = [BoardEntry(entry.platform, now if entry.ts is None else entry.ts,
+                                 ingest_title(entry.title), entry.rank, entry.heat, entry.url or "", entry.board)
+                      for entry in body.boards]
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        result = db.ingest(topic_id, body.source or "ingest", works, boards, now)
+        if result is None:
+            raise HTTPException(404, "话题不存在")
+        return result
 
     @app.get("/api/topics/{topic_id}/curves")
     def curve(topic_id: int, range: Period = "7d", granularity: Granularity = "hour",

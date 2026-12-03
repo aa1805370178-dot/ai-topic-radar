@@ -11,7 +11,8 @@ from pydantic import Field
 
 from .db import DEFAULT_DB
 from .scheduler import DASHBOARD_URL
-from .server import Granularity, Metric, Period, Platform, Status, create_app, database_fingerprint
+from .server import (Granularity, IngestBoards, IngestSource, IngestWorks, Metric, Period, Platform, Status,
+                     create_app, database_fingerprint)
 
 TopicId = Annotated[int, Field(ge=1)]
 TopWorks = Annotated[int, Field(ge=0, le=50)]
@@ -93,6 +94,17 @@ def create_mcp(db_path=DEFAULT_DB, **app_options):
     async def radar_pin_work(topic_id: TopicId, url: str, *, ctx: Context) -> JSONMap:
         """Pin a supported platform work to a topic for future sampling."""
         return await request(ctx, "POST", f"/api/topics/{topic_id}/pin-work", json={"url": url})
+
+    @server.tool()
+    async def radar_ingest_metrics(topic_id: TopicId, works: IngestWorks | None = None,
+                                   boards: IngestBoards | None = None, source: IngestSource = "mcp_ingest",
+                                   *, ctx: Context) -> JSONMap:
+        """Write external cumulative counters or board snapshots to a topic. Supply at least one observation."""
+        body = {"source": source}
+        for name, entries in (("works", works), ("boards", boards)):
+            if entries is not None:
+                body[name] = [entry.model_dump(mode="json", exclude_unset=True) for entry in entries]
+        return await request(ctx, "POST", f"/api/topics/{topic_id}/ingest", json=body)
 
     @server.tool()
     async def radar_run_sample(topic_id: TopicId | None = None, *, ctx: Context) -> JSONMap:

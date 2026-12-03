@@ -168,6 +168,132 @@ class TrackerAPITests(unittest.TestCase):
         self.assertEqual(self.client.delete(path).status_code, 204)
         self.assertEqual(self.client.get(path).status_code, 404)
 
+    def test_ingest_work_upserts_metadata_metrics_and_provenance(self):
+        topic_id = self.post_topic().json()["id"]
+        path = f"/api/topics/{topic_id}/ingest"
+        ts = now_ts()
+        work = {"platform": "B站", "work_id": WORK_ID, "title": " <b>AI</b> &amp; 雷达 ",
+                "author": "采集样本", "published": ts - DAY, "pin": True,
+                "views": 100, "likes": 12, "comments": 5, "shares": 2, "collects": 4, "danmaku": 6}
+        with patch("tracker.server.now_ts", return_value=ts):
+            response = self.client.post(path, json={"source": "local-collector", "works": [work]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"topic_id": topic_id, "source": "local-collector", "works_ingested": 1,
+                                          "metrics_written": 1, "boards_ingested": 0, "timeseries_updated": 2})
+        history_path = f"/api/works/B站/{WORK_ID}/history"
+        history = self.client.get(history_path).json()
+        self.assertEqual(history["work"], {"platform": "B站", "work_id": WORK_ID, "title": "AI & 雷达",
+                                           "author": "采集样本", "published": ts - DAY, "url": URL})
+        self.assertEqual(history["points"], [{"ts": ts, "views": 100, "likes": 12, "comments": 5, "shares": 2,
+                                              "collects": 4, "danmaku": 6, "engagement": 40.0,
+                                              "raw_source": "ingest:local-collector"}])
+
+        response = self.client.post(path, json={"works": [{"platform": "B站", "url": URL+"?ref=sample#section",
+            "title": "AI 更新", "ts": ts, "views": 150}]})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["source"], "external")
+        history = self.client.get(history_path).json()
+        self.assertEqual((history["work"]["url"], history["work"]["title"], history["work"]["author"]),
+                         (URL, "AI 更新", "采集样本"))
+        point, = history["points"]
+        self.assertEqual((point["views"], point["likes"], point["engagement"], point["raw_source"]),
+                         (150, 12, 40.0, "ingest:external"))
+        run = self.client.get("/api/runs?limit=1").json()["items"][0]
+        self.assertEqual((run["topic_id"], run["stage"], run["adapter"], run["ok"],
+                          run["items_found"], run["items_sampled"]), (topic_id, "ingest", "external", 1, 1, 1))
+        with self.db.connect() as conn:
+            link = conn.execute("SELECT source,pinned FROM topic_works WHERE topic_id=?", (topic_id,)).fetchone()
+        self.assertEqual(tuple(link), ("external", 1))
+
+    def test_ingest_updates_curves_for_later_observations_and_backfills(self):
+        topic_id = self.post_topic().json()["id"]
+        path = f"/api/topics/{topic_id}"
+        base = now_ts() // DAY * DAY - 25 * HOUR
+
+        def ingest(ts, comments):
+            response = self.client.post(path+"/ingest", json={"works": [
+                {"platform": "B站", "work_id": WORK_ID, "title": "AI 作品", "ts": ts, "comments": comments}]})
+            self.assertEqual(response.status_code, 200, response.text)
+
+        def curve(granularity):
+            response = self.client.get(path+"/curves", params={"range": "all", "granularity": granularity,
+                                                               "metric": "delta_comments"})
+            self.assertEqual(response.status_code, 200, response.text)
+            return {point["ts"]: point["value"] for point in response.json()["series"]["B站"]}
+
+        ingest(base, 10)
+        ingest(base + 2 * HOUR, 30)
+        self.assertEqual(curve("hour"), {base: 10, base + HOUR: 10, base + 2 * HOUR: 0})
+        ingest(base + HOUR, 14)
+        self.assertEqual(curve("hour"), {base: 4, base + HOUR: 16, base + 2 * HOUR: 0})
+        self.assertEqual(curve("raw"), {base: 0, base + HOUR: 4, base + 2 * HOUR: 16})
+        day = base // DAY * DAY
+        self.assertEqual(curve("day"), {day: 4, day + DAY: 16})
+
+    def test_ingest_boards_and_metadata_only_work(self):
+        topic_id = self.post_topic().json()["id"]
+        path = f"/api/topics/{topic_id}"
+        ts = now_ts()
+        with patch("tracker.server.now_ts", return_value=ts):
+            result = self.client.post(path+"/ingest", json={"source": "", "boards": [
+                {"platform": "B站", "title": " <b>AI</b> 榜单 ", "rank": 3, "heat": 400,
+                 "url": "http://example.com:8080/board?token=test"},
+                {"platform": "B站", "board": "热议", "title": "不相关", "rank": 1, "ts": ts}]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json(), {"topic_id": topic_id, "source": "ingest", "works_ingested": 0,
+                                        "metrics_written": 0, "boards_ingested": 2, "timeseries_updated": 2})
+        ranks = self.client.get(path+"/curves?range=all&metric=board_rank").json()["series"]["B站"]
+        self.assertEqual(ranks, [{"ts": ts // HOUR * HOUR, "value": 3}])
+        with self.db.connect() as conn:
+            board = conn.execute("SELECT * FROM board_snapshots WHERE board='外部热榜'").fetchone()
+            self.assertEqual(tuple(board), ("B站", "外部热榜", ts, "AI 榜单", 3, 400,
+                                            "http://example.com:8080/board"))
+            self.assertEqual(conn.execute("SELECT MAX(board_max_heat) FROM topic_timeseries WHERE topic_id=?",
+                                          (topic_id,)).fetchone()[0], 400)
+        result = self.client.post(path+"/ingest", json={"works": [
+            {"platform": "B站", "title": "AI 作品", "url": URL.replace("https:", "http:"), "ts": 0}]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["metrics_written"], 1)
+        point, = self.client.get(f"/api/works/B站/{WORK_ID}/history").json()["points"]
+        self.assertEqual((point["ts"], point["views"], point["engagement"]), (0, None, None))
+
+    def test_ingest_rejects_invalid_payloads_and_missing_topic(self):
+        path = f"/api/topics/{self.post_topic().json()['id']}/ingest"
+        work = {"platform": "B站", "work_id": WORK_ID, "title": "AI"}
+        board = {"platform": "B站", "title": "AI", "rank": 1}
+        for payload in ({}, {"works": [], "boards": []}, {"works": None}, {"source": 1, "works": [work]},
+                        {"source": "x" * 65, "works": [work]}, {"works": [work] * 201}, {"boards": [board] * 201},
+                        {"works": [work], "unexpected": True}, {"works": work},
+                        {"works": [work, {"platform": "B站", "title": "缺少 ID"}]},
+                        {"works": [{"platform": "微博", "title": "平台不匹配", "url": URL}]}):
+            with self.subTest(fields=list(payload)):
+                self.assertEqual(self.client.post(path, json=payload).status_code, 422)
+        for fields in ({"platform": "HN"}, {"title": " <b> </b> "}, {"views": -1}, {"comments": "10"},
+                       {"ts": 2.0}, {"published": -1}, {"likes": True}, {"collects": None}, {"pin": 1},
+                       {"work_id": ""}, {"url": "ftp://example.com"}, {"url": "https://"},
+                       {"url": "https://user:pass@example.com/"}, {"extra": "no"}):
+            with self.subTest(work_fields=fields):
+                self.assertEqual(self.client.post(path, json={"works": [work | fields]}).status_code, 422)
+        for fields in ({"rank": 0}, {"rank": True}, {"heat": -1}, {"title": " "}, {"url": "javascript:alert(1)"}):
+            with self.subTest(board_fields=fields):
+                self.assertEqual(self.client.post(path, json={"boards": [board | fields]}).status_code, 422)
+        self.assertEqual(self.client.post("/api/topics/999999/ingest", json={"works": [work]}).status_code, 404)
+        self.assertEqual(self.client.get("/api/runs").json()["items"], [])
+        self.assertEqual(self.client.get(f"/api/works/B站/{WORK_ID}/history").status_code, 404)
+
+    def test_ingest_rolls_back_if_aggregation_fails(self):
+        topic_id = self.post_topic().json()["id"]
+        with patch("tracker.analytics.aggregate_topic", side_effect=RuntimeError("aggregation failed")):
+            response = self.client.post(f"/api/topics/{topic_id}/ingest", json={
+                "works": [{"platform": "B站", "title": "AI 作品", "work_id": WORK_ID, "likes": 4}],
+                "boards": [{"platform": "B站", "title": "AI 榜单", "rank": 1}],
+            })
+        self.assertEqual(response.status_code, 500)
+        with self.db.connect() as conn:
+            for table in ("tracked_works", "topic_works", "work_metrics", "board_snapshots",
+                          "collector_runs", "topic_timeseries"):
+                self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
+
     def test_pin_manual_sampling_curves_drill_and_history(self):
         topic_id = self.post_topic().json()["id"]
         path = f"/api/topics/{topic_id}"

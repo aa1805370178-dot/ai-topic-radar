@@ -26,7 +26,7 @@ function json(response, data, status = 200) {
 
 const ping = { ok: true, service: 'ai-topic-radar', version: '2.0.0' }
 
-test('registers six Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
+test('registers seven Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
   const seen = []
   const masked = { platforms: { 'B站': { configured: true, masked_preview: 'cookie=***' } } }
   const server = createServer(async (request, response) => {
@@ -50,7 +50,7 @@ test('registers six Cordis tools with raw schemas and calls the expected HTTP ro
   assert.equal(name, 'dsh-ai-topic-radar')
   assert.deepEqual(inject, ['tools'])
   assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_topic_curves',
-    'radar_manage_topic', 'radar_run_sample', 'radar_schedule_status', 'radar_auth_status'])
+    'radar_manage_topic', 'radar_ingest_metrics', 'radar_run_sample', 'radar_schedule_status', 'radar_auth_status'])
   for (const definition of definitions.values()) {
     assert.equal(definition.parameters.type, 'object')
     assert.equal(definition.parameters.additionalProperties, false)
@@ -79,6 +79,45 @@ test('registers six Cordis tools with raw schemas and calls the expected HTTP ro
     { method: 'GET', path: '/api/schedule', query: { limit_runs: '3' }, body: null })
   assert.deepEqual(await call('auth_status', {}), masked)
   await assert.rejects(call('topic_curves', { topic_id: '../auth' }), /positive integer/)
+})
+
+test('forwards BYOD work observations and board snapshots as JSON', async t => {
+  const requests = []
+  const result = { topic_id: 17, source: 'agent-collector', works_ingested: 1,
+    metrics_written: 1, boards_ingested: 1, timeseries_updated: 2 }
+  const server = createServer(async (request, response) => {
+    if (request.url === '/ping') return json(response, ping)
+    assert.equal(request.headers['content-type'], 'application/json')
+    assert.equal(request.headers.authorization, undefined)
+    let bytes = ''
+    for await (const chunk of request) bytes += chunk
+    requests.push({ method: request.method, path: request.url, body: JSON.parse(bytes) })
+    json(response, result)
+  })
+  const tool = tools({ url: await listen(server) }).get('radar_ingest_metrics')
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const schema = tool.parameters
+  assert.deepEqual(schema.required, ['topic_id'])
+  assert.deepEqual(schema.anyOf, ['works', 'boards'].map(key =>
+    ({ required: [key], properties: { [key]: { minItems: 1 } } })))
+  assert.equal(schema.properties.source.maxLength, 64)
+  assert.equal(schema.properties.works.maxItems, 200)
+  assert.equal(schema.properties.boards.maxItems, 200)
+  assert.equal(schema.properties.works.items.additionalProperties, false)
+  assert.deepEqual(schema.properties.works.items.anyOf, [{ required: ['work_id'] }, { required: ['url'] }])
+  assert.equal(schema.properties.works.items.properties.likes.minimum, 0)
+  assert.equal(schema.properties.boards.items.additionalProperties, false)
+  assert.equal(schema.properties.boards.items.properties.rank.minimum, 1)
+  const works = [{ platform: 'B站', url: 'https://www.bilibili.com/video/BV1Ab411c7ZZ',
+    title: 'AI 作品', ts: 1750000000, views: 120, pin: false }]
+  const boards = [{ platform: '微博', title: 'AI 榜单', rank: 2, heat: 80 }]
+  assert.deepEqual(await tool.execute({ topic_id: 17, works, boards, source: result.source }), result)
+  await tool.execute({ topic_id: 17, boards })
+  assert.deepEqual(requests, [
+    { method: 'POST', path: '/api/topics/17/ingest', body: { source: result.source, works, boards } },
+    { method: 'POST', path: '/api/topics/17/ingest', body: { boards } },
+  ])
+  await assert.rejects(tool.execute({ topic_id: '../auth', works }), /positive integer/)
 })
 
 test('parallel calls start a missing dashboard once and wait for its ping', async t => {

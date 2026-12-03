@@ -3,6 +3,9 @@ from urllib.parse import quote, urlencode
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
                    first, metric_count, source_ts, unique_works, valid_id, work_url)
 
+API_HOME = "https://edith.xiaohongshu.com/"
+USER_ME = API_HOME + "api/sns/web/v2/user/me"
+
 
 class Xiaohongshu(PlatformAdapter):
     platform = "小红书"
@@ -61,6 +64,26 @@ class Xiaohongshu(PlatformAdapter):
         return self.select_work(data, key)
 
     def verify_cookie(self):
-        doc = self.http("https://edith.xiaohongshu.com/api/sns/web/v2/user/me", credential="cookie")
-        user = doc.get("data") or {}
-        return doc.get("success") is True and bool(first(user, "user_id", "userId")) and user.get("guest") is not True
+        try:
+            if self._authenticated_user(self.http(USER_ME, credential="cookie")):
+                return True
+        except (Unavailable, ValueError):
+            pass
+        if self.browser is None:
+            return False
+
+        # The site's explore page makes its own signed user/me request.
+        with self.browser.verifying_cookie(self.cookie, urls=(self.home, API_HOME)) as context:
+            response = self.navigate_for_response(
+                context.new_page(), self.home + "explore",
+                lambda r: r.url.partition("?")[0] == USER_ME and r.request.method == "GET",
+            )
+            return response.ok and self._authenticated_user(response.json())
+
+    @staticmethod
+    def _authenticated_user(doc):
+        if not isinstance(doc, dict) or doc.get("success") is not True or doc.get("code") != 0:
+            return False
+        user = doc.get("data")
+        return (isinstance(user, dict) and user.get("guest") is False
+                and bool(user.get("user_id") or user.get("userId")))

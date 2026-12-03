@@ -507,6 +507,19 @@ class BrowserLogin:
             lock.release()
 
     @contextmanager
+    def verifying_cookie(self, cookie, *, urls):
+        """Check a saved Cookie in a temporary profile scoped to the supplied site hosts."""
+        pairs = []
+        for part in cookie.split(";"):
+            name, _, value = part.strip().partition("=")
+            if value and re.fullmatch(r"[\w.\-]+", name, flags=re.ASCII):
+                pairs.append((name, value))
+        with browser_context("", headless=True) as context:
+            context.add_cookies([{"url": url, "name": name, "value": value}
+                                 for url in urls for name, value in pairs])
+            yield context
+
+    @contextmanager
     def collecting(self, platform):
         profile = self.vault.profiles / PLATFORMS[platform]
         if not profile.is_dir():

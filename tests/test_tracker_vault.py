@@ -205,6 +205,70 @@ class TrackerVaultTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], ["taskkill.exe", "/PID", "1234", "/T", "/F"])
         process.kill.assert_not_called()
 
+    def test_xiaohongshu_verifies_in_browser_after_unsigned_request_is_rejected(self):
+        platform = "小红书"
+        self.vault.save(platform, {"cookie": "web_session=***==; id_token=***"}, source="playwright")
+        page = Mock()
+        context = Mock()
+        context.new_page.return_value = page
+        me = "https://edith.xiaohongshu.com/api/sns/web/v2/user/me"
+        response = Mock(url=me, ok=True, request=SimpleNamespace(method="GET"))
+        response.json.return_value = {"code": 0, "success": True, "data": {"guest": False, "user_id": "fixture"}}
+
+        @contextmanager
+        def expect_response(matches, *, timeout):
+            self.assertFalse(matches(Mock(url=me, request=SimpleNamespace(method="OPTIONS"))))
+            self.assertFalse(matches(Mock(url=me.replace("edith.", "other."))))
+            self.assertTrue(matches(response))
+            yield SimpleNamespace(value=response)
+
+        page.expect_response.side_effect = expect_response
+        with patch.object(Xiaohongshu, "http", side_effect=Unavailable("HTTP 406")) as http, \
+                patch("tracker.vault.browser_context") as launch:
+            launch.return_value.__enter__.return_value = context
+            before = self.path.read_bytes()
+            result = verify_credentials(platform, self.vault, BrowserLogin(self.vault))
+            self.assertTrue(before == self.path.read_bytes())
+
+        self.assertEqual(result, AuthCheckResult(True, "cookie"))
+        http.assert_called_once_with(me, credential="cookie")
+        launch.assert_called_once_with("", headless=True)
+        page.goto.assert_called_once_with("https://www.xiaohongshu.com/explore",
+                                         wait_until="domcontentloaded", timeout=10000)
+        cookies, = context.add_cookies.call_args.args
+        self.assertEqual({(row["url"], row["name"]) for row in cookies}, {
+            (url, name) for url in ("https://www.xiaohongshu.com/", "https://edith.xiaohongshu.com/")
+            for name in ("web_session", "id_token")
+        })
+        self.assertTrue(all(row["value"] == "***==" for row in cookies if row["name"] == "web_session"))
+
+    def test_xiaohongshu_rejects_guest_and_unauthenticated_responses(self):
+        platform = "小红书"
+        self.vault.save(platform, {"cookie": "a1=***"})
+        browser = BrowserLogin(self.vault)
+        for doc in (
+            {"success": True, "code": 0, "data": {"guest": True, "user_id": "fixture"}},
+            {"success": True, "code": 0, "data": {"user_id": "fixture"}},
+            {"success": True, "code": 0, "data": {"guest": False}},
+            {"success": False, "code": -1, "data": None},
+        ):
+            response = Mock(ok=True)
+            response.json.return_value = doc
+            with self.subTest(doc=doc), patch.object(Xiaohongshu, "http", return_value=doc), \
+                    patch.object(browser, "verifying_cookie"), \
+                    patch.object(Xiaohongshu, "navigate_for_response", return_value=response):
+                result = verify_credentials(platform, self.vault, browser)
+                self.assertEqual(result, AuthCheckResult(False, "invalid"))
+                response.json.assert_called_once_with()
+
+    def test_xiaohongshu_accepts_authenticated_direct_response_without_browser(self):
+        platform = "小红书"
+        self.vault.save(platform, {"cookie": "web_session=***"})
+        doc = {"success": True, "code": 0, "data": {"guest": False, "userId": "fixture"}}
+        with patch.object(Xiaohongshu, "http", return_value=doc):
+            result = verify_credentials(platform, self.vault, None)
+        self.assertEqual(result, AuthCheckResult(True, "cookie"))
+
     def test_tikhub_verification_filters_provider_detail(self):
         self.vault.save("tikhub", {"token": "token-private"})
         with patch("tracker.adapters.TikHub.http", return_value={"code": 200, "api_key_data": {"key": "token-private"}}):

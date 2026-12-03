@@ -220,6 +220,12 @@ class PlatformAdapter:
             raise Unavailable("TikHub 未返回成功状态", blocked=result.get("code") in (401, 403, 429))
         return result.get("data")
 
+    @staticmethod
+    def navigate_for_response(page, url, matches):
+        with page.expect_response(matches, timeout=8500) as pending:
+            page.goto(url, wait_until="domcontentloaded", timeout=10000)
+        return pending.value
+
     def page_data(self, url, channel, response_path=None):
         if channel != "browser":
             text = self.http(url, raw=True, credential=channel)
@@ -235,10 +241,8 @@ class PlatformAdapter:
             embedded = None
             if response_path:
                 try:
-                    with page.expect_response(lambda r: response_path in urlsplit(r.url).path,
-                                              timeout=8500) as pending:
-                        page.goto(url, wait_until="domcontentloaded", timeout=10000)
-                    embedded = pending.value.json()
+                    response = self.navigate_for_response(page, url, lambda r: response_path in urlsplit(r.url).path)
+                    embedded = response.json()
                 except Exception:
                     pass
             else:

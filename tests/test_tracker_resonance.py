@@ -54,22 +54,30 @@ class DriveRulesTests(unittest.TestCase):
     def stats(self, deltas, shares=(1,), spike=1, stage="peaking", authors=None):
         breadth = len(deltas) if authors is None else authors
         return drive_stats([{"delta_engagement": value} for value in deltas], breadth, breadth,
-                           {str(i): {"share_delta": share} for i, share in enumerate(shares)}, spike, stage)
+                           {str(i): {"share_delta": share, "delta_engagement": share * sum(deltas)}
+                            for i, share in enumerate(shares)}, spike, stage)
 
     def test_thresholds_and_cross_platform_precedence(self):
         for deltas, shares, kind in [
             ([0, 0, 0], (1,), "quiet"), ([10, 0], (1,), "single_hit"),
             ([70, 20, 10], (1,), "single_hit"), ([69, 20, 11], (1,), "mixed"),
             ([60, 20, 20], (1,), "mixed"), ([59, 21, 20], (1,), "group_resonance"),
-            ([50, 50, 0], (.5, .5), "mixed"), ([950, 55, 45], (.9, .1), "group_resonance"),
-            ([950, 55, 44], (.9, .1), "single_hit"),
+            ([50, 50, 0], (.5, .5), "mixed"), ([950, 55, 45], (.9, .1), "single_hit"),
+            ([65, 15, 10, 10], (.9, .1), "mixed"), ([65, 15, 10, 5, 5], (.9, .1), "group_resonance"),
+            ([65, 15, 10, 5, 5, 0], (1, 0), "mixed"), ([70, 10, 10, 5, 5], (.9, .1), "single_hit"),
         ]:
             with self.subTest(deltas=deltas, shares=shares):
                 self.assertEqual(self.stats(deltas, shares)["drive_type"], kind)
         quiet = self.stats([0, 0])
         self.assertEqual((quiet["top1_work_share"], quiet["top3_work_share"], quiet["resonance_heat_score"]),
                          (None, None, 0))
-        self.assertIn("主要增量集中在单作", self.stats([950, 55, 45], (.9, .1))["heat_verdict"])
+
+    def test_single_hit_precedes_resonance_with_a_dormant_second_platform(self):
+        result = self.stats([99100, 500, 400, 0], (1, 0))
+        self.assertEqual((result["distinct_platforms"], result["active_growing_platforms"],
+                          result["top1_work_share"], result["drive_type"], result["drive_label"]),
+                         (2, 1, .991, "single_hit", "单作驱动"))
+        self.assertIn("99.1%", result["heat_verdict"])
 
     def test_score_rewards_crowd_breadth_spread_and_momentum(self):
         def score(*args, **kwargs):

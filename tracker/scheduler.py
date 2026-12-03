@@ -11,7 +11,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import zip_longest
 
+import requests
+
 from .adapters import get_adapter
+from .adapters.base import Unavailable
 from .adapters.public_boards import fetch_public_boards
 from .analytics import aggregate_topic, matches, topic_max_gap
 from .clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
@@ -21,6 +24,7 @@ from .vault import VaultError
 WINDOWS_TASK = "Lux-AI-Topic-Radar-Tracker"
 CRON_MARKER = "# ai-topic-radar-tracker"
 DASHBOARD_URL = "http://127.0.0.1:8765"
+METADATA_REQUEST_INTERVAL = .75
 logger = logging.getLogger(__name__)
 
 
@@ -215,6 +219,44 @@ class Scheduler:
         return [self.trigger(topic["id"], force=force) for topic in self.db.topics()
                 if topic["status"] == "active" and
                 (force or topic["last_sampled_at"]+topic["interval_minutes"]*60 <= now)]
+
+    def enrich_metadata(self, topic_id, limit):
+        platform = "B站"
+        rows = self.db.metadata_backfill_queue(topic_id, platform, limit)
+        result = {"topic_id": topic_id, "platform": platform, "selected": len(rows), "attempted": 0,
+                  "enriched": 0, "with_tags": 0, "unavailable": 0, "stopped_reason": ""}
+        try:
+            redact = self.vault.redactor()
+        except VaultError:
+            redact = unchanged
+        with self.adapter_factory(platform, self.vault, self.browser) as adapter:
+            channel = "cookie" if adapter.cookie else "public_api"
+            for index, row in enumerate(rows):
+                if index and self.stop_event.wait(METADATA_REQUEST_INTERVAL):
+                    break
+                result["attempted"] += 1
+                try:
+                    item = self._clean(adapter.detail(row, channel), redact)
+                except Unavailable as exc:
+                    result["unavailable"] += 1
+                    if exc.blocked:
+                        result["stopped_reason"] = str(exc)
+                        break
+                    continue
+                except (requests.RequestException, OSError):
+                    result["unavailable"] += 1
+                    result["stopped_reason"] = "B站连接失败或超时"
+                    break
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    result["unavailable"] += 1
+                    continue
+                with self.db.connect(write=True) as conn:
+                    if conn.execute("SELECT 1 FROM topic_works WHERE topic_id=? AND platform=? AND work_id=?",
+                                    (topic_id, platform, row["work_id"])).fetchone():
+                        if self.db.store_semantic_metadata(conn, item):
+                            result["enriched"] += 1
+                            result["with_tags"] += bool(item.tags)
+        return result
 
     def wait(self, tasks):
         while True:

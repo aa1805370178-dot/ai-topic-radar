@@ -8,11 +8,13 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from tracker.adapters import Bilibili, Douyin, Weibo, Xiaohongshu, verify_credentials
-from tracker.adapters.base import AuthCheckResult, PlatformAdapter, Unavailable, parse_work_url
+from tracker.adapters.base import AuthCheckResult, MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, parse_work_url
 from tracker.adapters.public_boards import fetch_public_boards
+from tracker.db import HOUR, Database, now_ts
+from tracker.scheduler import METADATA_REQUEST_INTERVAL, Scheduler
 from tracker.vault import BrowserLogin, Vault, VaultError
 
 
@@ -335,6 +337,75 @@ class TrackerVaultTests(unittest.TestCase):
                 self.assertEqual(item.title, "AI")
                 point = item.metrics
                 self.assertEqual((point.views, point.comments, point.shares, point.collects, point.danmaku), expected)
+
+    def test_bilibili_detail_prioritizes_topics_and_falls_back_to_view(self):
+        key = "BV1Fx1SzBEEH"
+        video = {"bvid": key, "title": "停电啦，还能做生意吗？【AI全民制作人】", "desc": " ",
+                 "dynamic": "#浣熊##萌宠日常#", "tname": "动画", "tname_v2": "动画", "tag": "喵星人,短片",
+                 "stat": {"view": 80}}
+        detail = {"View": video, "Tags": [{"tag_name": "喵星人", "tag_type": "old_channel"},
+                                           {"tag_name": "AI萌宠故事", "tag_type": "topic"},
+                                           {"tag_name": "浣熊", "tag_type": "old_channel"}]}
+        with Bilibili(self.vault, None) as adapter:
+            with patch.object(adapter, "_web", return_value=detail) as web:
+                item, = adapter.resample({"work_id": key}, "public_api")
+                self.assertEqual(item.tags, ("AI萌宠故事", "喵星人", "浣熊", "动画", "萌宠日常", "短片"))
+                self.assertEqual(item.description, video["dynamic"])
+                web.assert_called_once_with("view/detail", {"bvid": key}, "public_api")
+            for missing in ({"Tags": detail["Tags"]}, Unavailable("服务暂不可用")):
+                with self.subTest(missing=missing), patch.object(adapter, "_web", side_effect=[missing, video]) as web:
+                    item, = adapter.resample({"work_id": key}, "public_api")
+                    self.assertEqual(item.metrics.views, 80)
+                    self.assertEqual(item.tags, ("动画", "浣熊", "萌宠日常", "喵星人", "短片"))
+                    self.assertEqual(web.call_args_list, [call(path, {"bvid": key}, "public_api")
+                                                         for path in ("view/detail", "view")])
+
+    def test_platform_normalizers_extract_structured_and_inline_topics(self):
+        fixtures = (
+            (Weibo, {"id": 123, "user": {}, "text": "<a>#萌宠日常#</a> #AI",
+                     "topic_struct": [{"topic_title": "#参与活动#"}]}),
+            (Xiaohongshu, {"note_card": {"note_id": "697c0eee000000000a03c308", "title": "#萌宠日常[话题]#",
+                           "desc": "一起看 #AI", "tagList": [{"name": "参与活动"}]}}),
+            (Douyin, {"aweme_id": "123", "title": "#萌宠日常", "desc": "一起看 #AI",
+                      "text_extra": [{"hashtag_name": "参与活动"}, {"user_id": "ignored"}]}),
+        )
+        for cls, row in fixtures:
+            with self.subTest(platform=cls.platform), cls(self.vault, None) as adapter:
+                tags = adapter.normalize(row).tags
+                self.assertEqual(tags[0], "参与活动")
+                self.assertCountEqual(tags, ("参与活动", "萌宠日常", "AI"))
+
+    def test_metadata_backfill_prioritizes_growth_and_preserves_sampling_state(self):
+        db = Database(self.path.with_name("radar.sqlite"))
+        db.initialize()
+        topic_id = db.topics()[0]["id"]
+        now = now_ts()
+        hot, steady, tagged = (f"BV1AA411{i:04d}" for i in range(3))
+        with db.connect(write=True) as conn:
+            for key, gains in ((hot, (10, 80)), (steady, (200, 210)), (tagged, (0, 1000))):
+                item = NormalizedWork("B站", key, "作品", "", tags=("已知",) if key == tagged else ())
+                db.attach(conn, topic_id, item, now - HOUR)
+                for ts, likes in zip((now - HOUR, now), gains):
+                    db.store_metric(conn, "B站", key, ts, MetricPoint(likes=likes), "fixture")
+        scheduler = Scheduler(db, self.vault, None)
+        self.addCleanup(scheduler.stop)
+        detail = {"View": {"bvid": hot, "title": "详情标题"},
+                  "Tags": [{"tag_type": "topic", "tag_name": "萌宠日常"}]}
+        with (patch.object(Bilibili, "_web", side_effect=[detail, Unavailable("限流", blocked=True)]) as web,
+              patch.object(scheduler.stop_event, "wait", return_value=False) as wait):
+            result = scheduler.enrich_metadata(topic_id, 3)
+        self.assertEqual((result["attempted"], result["enriched"], result["with_tags"], result["stopped_reason"]),
+                         (2, 1, 1, "限流"))
+        self.assertEqual([args.args[:2] for args in web.call_args_list],
+                         [("view/detail", {"bvid": hot}), ("view/detail", {"bvid": steady})])
+        wait.assert_called_once_with(METADATA_REQUEST_INTERVAL)
+        with Bilibili(self.vault, None) as adapter, db.connect(write=True) as conn:
+            tracked = conn.execute("SELECT title,last_seen FROM tracked_works WHERE work_id=?", (hot,)).fetchone()
+            self.assertEqual(tuple(tracked), ("作品", now - HOUR))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM work_metrics").fetchone()[0], 6)
+            db.attach(conn, topic_id, adapter.normalize({"bvid": hot, "title": "作品", "tname": "动画"}), now)
+            self.assertEqual(json.loads(conn.execute("SELECT tags_json FROM work_semantic_metadata WHERE work_id=?",
+                                                     (hot,)).fetchone()[0]), ["萌宠日常"])
 
     def test_public_board_preserves_heat_and_rejects_stale_snapshots(self):
         data = [{"platform": "weibo", "ok": True, "fetched_at": 100000,

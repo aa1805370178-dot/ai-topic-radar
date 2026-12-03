@@ -19,6 +19,9 @@ from ..vault import VaultError
 TIKHUB = "https://api.tikhub.io/api/v1/"
 SHORT_HOSTS = {"b23.tv", "v.douyin.com", "xhslink.com", "www.xhslink.com", "t.cn"}
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+HASHTAG_WORD = r"[\w-]+(?:[.+][\w-]+)*"
+HASHTAG = re.compile(rf"[#＃]([^\s#＃](?:[^#＃\r\n]*?[^\s#＃])?(?=(?:\[话题\])?[#＃](?![\w-]))"
+                     rf"|{HASHTAG_WORD})(?:\[话题\])?(?:[#＃](?![#＃]))?")
 # HTTP debug logging can include URLs with provider tokens or Cookie headers.
 logging.getLogger("urllib3.connectionpool").setLevel(logging.WARNING)
 
@@ -50,6 +53,7 @@ class NormalizedWork:
     tags: tuple[str, ...] = ()
     author_id: str = ""
     follower_count: int | None = None
+    replace_tags: bool = True
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,31 @@ class Unavailable(Exception):
 
 def clean_text(value, limit=360):
     return html.unescape(re.sub(r"<[^>]+>", "", str(value or ""))).strip()[:limit]
+
+
+def hashtags(*texts):
+    for value in texts:
+        if isinstance(value, str):
+            yield from HASHTAG.findall(clean_text(value, len(value)))
+
+
+def normalized_tags(values):
+    tags = (clean_text(value, 120).strip("#＃ ").removesuffix("[话题]").rstrip()
+            for value in values if isinstance(value, str))
+    return tuple(dict.fromkeys(" ".join(tag.split())[:60].rstrip() for tag in tags if tag))[:20]
+
+
+def field_tags(row, fields, names):
+    for field in fields:
+        entries = row.get(field)
+        if isinstance(entries, (str, dict)):
+            entries = [entries]
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    entry = next((entry[name] for name in names if entry.get(name)), None)
+                if isinstance(entry, str):
+                    yield from HASHTAG.findall(entry) or (entry,)
 
 
 def source_ts(value):

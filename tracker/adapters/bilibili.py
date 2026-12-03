@@ -1,11 +1,13 @@
 import re
 from dataclasses import replace
 
+import requests
+
 from boards import is_ai
 from sources import objects
 
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
-                   metric_count, source_ts, unique_works, valid_id, work_url)
+                   hashtags, metric_count, normalized_tags, source_ts, unique_works, valid_id, work_url)
 
 
 class Bilibili(PlatformAdapter):
@@ -20,11 +22,18 @@ class Bilibili(PlatformAdapter):
                               blocked=result.get("code") in (-101, -352, -412, -799))
         return result["data"]
 
-    def normalize(self, row):
+    def normalize(self, row, tags=None):
         key = str(row.get("bvid") or "")
         if not valid_id(self.platform, key) or not row.get("title"):
             return None
         stats = row.get("stat") or row
+        entries = [tag for tag in tags if isinstance(tag, dict)] if isinstance(tags, list) else []
+        entries.sort(key=lambda tag: tag.get("tag_type") != "topic")
+        work_tags = normalized_tags([
+            *(tag.get("tag_name") for tag in entries), row.get("tname"), row.get("tname_v2"),
+            *hashtags(row.get("dynamic")), *str(row.get("tag") or "").split(","),
+            *hashtags(row.get("title"), row.get("desc"), row.get("description")),
+        ])
         return NormalizedWork(self.platform, key, clean_text(row["title"]), work_url(self.platform, key),
             str((row.get("owner") or {}).get("mid") or row.get("mid") or ""),
             source_ts(row.get("pubdate")),
@@ -32,9 +41,22 @@ class Bilibili(PlatformAdapter):
                         likes=metric_count(stats.get("like")), comments=metric_count(stats.get("reply")),
                         shares=metric_count(stats.get("share")), collects=metric_count(stats.get("favorite")),
                         danmaku=metric_count(stats.get("danmaku", stats.get("video_review")))),
-            description=clean_text(row.get("desc") or row.get("description"), 1200),
+            description=(clean_text(row.get("desc"), 1200) or clean_text(row.get("description"), 1200)
+                         or clean_text(row.get("dynamic"), 1200)),
             locator=str(metric_count(row.get("aid") or row.get("id")) or ""),
-            tags=tuple(tag for raw in str(row.get("tag") or "").split(",") if (tag := clean_text(raw, 60)))[:20])
+            tags=work_tags, replace_tags=any(tag.get("tag_name") for tag in entries))
+
+    @staticmethod
+    def _view_params(key):
+        return {"aid": key[2:]} if key.startswith("av") else {"bvid": key}
+
+    def detail(self, work, channel):
+        key = work["work_id"]
+        data = self._web("view/detail", self._view_params(key), channel)
+        view = data.get("View") if isinstance(data, dict) else None
+        if not isinstance(view, dict) or not (item := self.normalize(view, data.get("Tags"))):
+            raise Unavailable("B站详情未返回视频信息")
+        return replace(item, work_id=key)
 
     def channels(self, stage):
         yield "cookie" if self.cookie else "cookie_missing"
@@ -94,8 +116,13 @@ class Bilibili(PlatformAdapter):
             item = next((item for row in objects(data) if (item := self.normalize(row))
                          and (item.work_id == key or key.startswith("av")) and item.metrics.has_data()), None)
         else:
-            params = {"aid": key[2:]} if key.startswith("av") else {"bvid": key}
-            item = self.normalize(self._web("view", params, channel))
+            try:
+                item = self.detail(work, channel)
+                if item.metrics.has_data():
+                    return [item]
+            except (Unavailable, requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+                pass
+            item = self.normalize(self._web("view", self._view_params(key), channel))
         if item is None or not item.metrics.has_data():
             raise Unavailable("未取得视频计数")
         return [replace(item, work_id=key)]

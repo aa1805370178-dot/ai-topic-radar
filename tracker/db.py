@@ -411,16 +411,46 @@ class Database:
             source=CASE WHEN ? OR excluded.pinned THEN excluded.source ELSE topic_works.source END""",
             (topic_id, work.platform, work.work_id, source or ("manual_pin" if pinned else "discovery"),
              int(pinned), ts, source is not None))
-        if work.description or work.tags or work.author_id or work.follower_count is not None:
-            conn.execute("""INSERT INTO work_semantic_metadata
-                (platform,work_id,description,tags_json,author_id,follower_count) VALUES (?,?,?,?,?,?)
-                ON CONFLICT(platform,work_id) DO UPDATE SET
-                description=COALESCE(NULLIF(excluded.description,''),work_semantic_metadata.description),
-                tags_json=COALESCE(NULLIF(excluded.tags_json,'[]'),work_semantic_metadata.tags_json),
-                author_id=COALESCE(NULLIF(excluded.author_id,''),work_semantic_metadata.author_id),
-                follower_count=COALESCE(excluded.follower_count,work_semantic_metadata.follower_count)""",
-                (work.platform, work.work_id, work.description, json.dumps(work.tags, ensure_ascii=False),
-                 work.author_id, work.follower_count))
+        self.store_semantic_metadata(conn, work)
+
+    @staticmethod
+    def store_semantic_metadata(conn, work):
+        if not (work.description or work.tags or work.author_id or work.follower_count is not None):
+            return False
+        conn.execute("""INSERT INTO work_semantic_metadata
+            (platform,work_id,description,tags_json,author_id,follower_count) VALUES (?,?,?,?,?,?)
+            ON CONFLICT(platform,work_id) DO UPDATE SET
+            description=COALESCE(NULLIF(excluded.description,''),work_semantic_metadata.description),
+            tags_json=CASE WHEN ? OR TRIM(work_semantic_metadata.tags_json) IN ('[]','','null')
+                      THEN COALESCE(NULLIF(excluded.tags_json,'[]'),work_semantic_metadata.tags_json)
+                      ELSE work_semantic_metadata.tags_json END,
+            author_id=COALESCE(NULLIF(excluded.author_id,''),work_semantic_metadata.author_id),
+            follower_count=COALESCE(excluded.follower_count,work_semantic_metadata.follower_count)""",
+            (work.platform, work.work_id, work.description, json.dumps(work.tags, ensure_ascii=False),
+             work.author_id, work.follower_count, work.replace_tags))
+        return True
+
+    def metadata_backfill_queue(self, topic_id, platform, limit, now=None):
+        now = now_ts() if now is None else now
+        recent = now - 3 * DAY
+        with self.connect() as conn:
+            return [dict(row) for row in conn.execute("""
+                WITH candidates AS (
+                    SELECT tw.work_id,
+                        MAX(w.published, w.last_seen, tw.added_at, tw.last_tracked_at) AS activity_at,
+                        CASE WHEN json_valid(s.tags_json) THEN json_array_length(s.tags_json)=0 ELSE 1 END AS missing_tags,
+                        (SELECT engagement FROM work_metrics m WHERE m.platform=tw.platform AND m.work_id=tw.work_id
+                         AND m.ts<=? AND m.engagement IS NOT NULL ORDER BY m.ts DESC LIMIT 1) AS latest,
+                        (SELECT engagement FROM work_metrics m WHERE m.platform=tw.platform AND m.work_id=tw.work_id
+                         AND m.ts BETWEEN ? AND ? AND m.engagement IS NOT NULL ORDER BY m.ts LIMIT 1) AS baseline
+                    FROM topic_works tw JOIN tracked_works w USING(platform,work_id)
+                    LEFT JOIN work_semantic_metadata s USING(platform,work_id)
+                    WHERE tw.topic_id=? AND tw.platform=?
+                )
+                SELECT work_id FROM candidates
+                ORDER BY missing_tags DESC, (activity_at>=?) DESC, MAX(0,COALESCE(latest-baseline,0)) DESC,
+                    latest DESC, activity_at DESC, work_id
+                LIMIT ?""", (now, recent, now, topic_id, platform, recent, limit))]
 
     def store_metric(self, conn, platform, work_id, ts, point, source, *, allow_empty=False):
         values = {key: getattr(point, key) for key in METRICS}

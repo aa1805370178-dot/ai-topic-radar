@@ -11,7 +11,7 @@ from importlib.util import find_spec
 from math import expm1, fsum, log1p
 from typing import Literal
 
-from .adapters.base import valid_id, work_url
+from .adapters.base import HASHTAG, HASHTAG_WORD, normalized_tags, valid_id, work_url
 from .analytics import bucket_at, empty_bucket, lifecycle_fields, normalized_index, range_start, work_buckets
 from .creator_metrics import TopicDynamics, author_key
 from .db import CLUSTER_RESONANCE_COLUMNS, HOUR, now_ts, safe_url
@@ -24,7 +24,6 @@ DriveType = Literal["group_resonance", "single_hit", "mixed", "quiet"]
 DRIVE_LABELS = {"group_resonance": "群体共振", "single_hit": "单作驱动", "mixed": "头部带动", "quiet": "存量讨论"}
 QWEN_PREFIX = "Instruct: 根据讨论的具体新闻事件或创作母题进行聚类，忽略情绪化感叹词\nQuery: "
 INSTALL_GUIDANCE = "安装 CPU 语义依赖：python -m pip install -r requirements-cluster.txt"
-HASHTAG = re.compile(r"[#＃]([\w-]+)(?:\[话题\])?(?:[#＃](?![#＃]))?")
 WORDS = re.compile(r"[a-z][a-z0-9]*(?:[.+-][a-z0-9]+)*|[\u3400-\u9fff]+", re.I)
 STOPWORDS = frozenset("""这个 那个 什么 怎么 如何 为什么 还是 就是 不是 没有 可以 真的 其实
     已经 现在 今天 以及 大家 一起 一个 一下 各位 终于 直接 竟然 震惊 离谱 哈哈哈
@@ -69,7 +68,7 @@ def chinese_segmenter():
 
 def zh_hashtag_tokenizer(text):
     text = text.lower()
-    tokens = [f"#{tag}" for tag in HASHTAG.findall(text) if tag not in STOPWORDS]
+    tokens = [f"#{tag}" for tag in HASHTAG.findall(text)]
     cut = chinese_segmenter()
     for word in WORDS.findall(HASHTAG.sub(" ", text)):
         if word.isascii():
@@ -83,8 +82,9 @@ def zh_hashtag_tokenizer(text):
 
 
 def document_text(work):
-    tags = " ".join("#" + tag.strip().lstrip("#＃") for tag in json.loads(work["tags_json"] or "[]") if tag.strip())
-    return "\n".join(dict.fromkeys(text for raw in (work["title"], work["description"], tags)
+    tags = normalized_tags(json.loads(work["tags_json"] or "[]") or [])
+    tag_line = " ".join(f"#{tag}" if re.fullmatch(HASHTAG_WORD, tag) else f"#{tag}#" for tag in tags)
+    return "\n".join(dict.fromkeys(text for raw in (work["title"], tag_line, work["description"])
                                   if raw and (text := " ".join(raw.split()))))
 
 
@@ -227,20 +227,24 @@ class ZeroCostTopicEngine:
                 SELECT e.* FROM work_embeddings e JOIN topic_works tw USING(platform,work_id)
                 WHERE tw.topic_id=? AND model_name=?""", (works[0]["topic_id"], model_name))}
         keys = [(work["platform"], work["work_id"]) for work in works]
-        missing = [work for work, key in zip(works, keys) if key not in existing]
-        if missing:
-            documents = [document_text(work) for work in missing]
+        changed = []
+        for work, key in zip(works, keys):
+            doc = document_text(work)
+            if key not in existing or existing[key]["doc_text"] != doc:
+                changed.append((work, doc))
+        if changed:
+            documents = [doc for _, doc in changed]
             encoded = np.asarray(self._encode(model_name, documents), dtype="<f4")
-            if encoded.ndim != 2 or len(encoded) != len(missing) or not encoded.shape[1] or not np.isfinite(encoded).all():
+            if encoded.ndim != 2 or len(encoded) != len(changed) or not encoded.shape[1] or not np.isfinite(encoded).all():
                 raise ClusteringUnavailable("编码器返回了无效向量")
             if model_name != LEXICAL_MODEL:
                 encoded = unit_vectors(encoded).astype("<f4", copy=False)
             rows = [(work["platform"], work["work_id"], model_name, work["author"],
                      clean_display_title(work["title"]), doc, vector.tobytes(), len(vector), now)
-                    for work, doc, vector in zip(missing, documents, encoded)]
+                    for (work, doc), vector in zip(changed, encoded)]
             with self.db.connect(write=True) as conn:
                 self._renew(conn, token)
-                conn.executemany("INSERT INTO work_embeddings VALUES (?,?,?,?,?,?,?,?,?)", rows)
+                conn.executemany("INSERT OR REPLACE INTO work_embeddings VALUES (?,?,?,?,?,?,?,?,?)", rows)
             for platform, work_id, _, _, title, doc, vector, _, _ in rows:
                 existing[platform, work_id] = {"clean_title": title, "doc_text": doc, "vector": vector}
         records = [existing[key] for key in keys]
@@ -248,7 +252,7 @@ class ZeroCostTopicEngine:
         if model_name == LEXICAL_MODEL:
             idf = 1 + np.log((1 + len(vectors)) / (1 + np.count_nonzero(vectors, axis=0)))
             vectors = unit_vectors(vectors * idf)
-        return vectors, records, len(missing)
+        return vectors, records, len(changed)
 
     def _labels(self, vectors):
         import numpy as np
@@ -546,13 +550,14 @@ def drive_stats(works, authors, growing_authors, breakdown, spike, lifecycle_sta
     growing = sum(value > 0 for value in deltas)
     crowd = max(0.0, total - max(deltas, default=0.0))
     platforms = len(breakdown)
+    growing_platforms = sum(row["delta_engagement"] > 0 for row in breakdown.values())
     spread = 1 - max(row["share_delta"] for row in breakdown.values()) if total > 0 and platforms >= 2 else 0.0
     kind = "quiet"
     if total > 0:
-        if growing >= 3 and (top1 < .60 or (platforms >= 2 and crowd >= 100)):
-            kind = "group_resonance"
-        elif top1 >= .70 or growing == 1:
+        if top1 >= .70 or growing == 1:
             kind = "single_hit"
+        elif (top1 < .60 and growing >= 3) or (top1 < .70 and growing >= 5 and growing_platforms >= 2):
+            kind = "group_resonance"
         else:
             kind = "mixed"
     label = DRIVE_LABELS[kind]
@@ -567,14 +572,12 @@ def drive_stats(works, authors, growing_authors, breakdown, spike, lifecycle_sta
             heat *= .55 + .10 * (1 - top1) / .30
             verdict = f"单作驱动（Top1 占 {top1:.1%}），勿误判为全网趋势"
         elif kind == "group_resonance":
-            growing_platforms = sum(row["share_delta"] > 0 for row in breakdown.values())
             verdict = f"{growing_platforms} 平台群体共振 · {growing_authors} 位作者齐涨"
-            if top1 >= .70:
-                verdict += f" · 主要增量集中在单作（Top1 占 {top1:.1%}）"
         else:
             verdict = f"头部带动（Top1 占 {top1:.1%}） · {growing} 件作品增长"
     return {"total_delta_engagement": total, "delta_engagement": total, "drive_type": kind, "drive_label": label,
             "top1_work_share": top1, "top3_work_share": top3, "active_growing_works": growing,
+            "active_growing_platforms": growing_platforms,
             "non_top1_delta_engagement": crowd, "distinct_platforms": platforms, "platform_breakdown": breakdown,
             "non_leading_platform_share": spread, "resonance_heat_score": round(heat, 2), "heat_verdict": verdict}
 

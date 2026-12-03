@@ -1,7 +1,8 @@
 from urllib.parse import quote, urlencode
 
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
-                   first, metric_count, source_ts, unique_works, valid_id, work_url)
+                   field_tags, first, hashtags, metric_count, normalized_tags, source_ts, unique_works, valid_id,
+                   work_url)
 
 API_HOME = "https://edith.xiaohongshu.com/"
 USER_ME = API_HOME + "api/sns/web/v2/user/me"
@@ -24,6 +25,11 @@ class Xiaohongshu(PlatformAdapter):
         user = note.get("user") or {}
         stats = note.get("interactInfo") or note.get("interact_info") or note
         locator = first(row, "xsecToken", "xsec_token") or first(note, "xsecToken", "xsec_token") or ""
+        tags = normalized_tags([
+            *field_tags(note, ("tagList", "tag_list", "topics", "tags"), ("name", "tag_name", "tagName")),
+            *hashtags(note.get("title"), note.get("display_title"), note.get("displayTitle"), note.get("desc"),
+                      note.get("description")),
+        ])
         return NormalizedWork(self.platform, key, clean_text(title), work_url(self.platform, key),
             str(first(user, "userId", "user_id", "userid", "id") or ""),
             source_ts(first(note, "time", "create_time", "publish_time", "timestamp")),
@@ -32,7 +38,7 @@ class Xiaohongshu(PlatformAdapter):
                         comments=metric_count(first(stats, "commentCount", "comment_count", "comments_count")),
                         shares=metric_count(first(stats, "shareCount", "share_count", "shared_count")),
                         collects=metric_count(first(stats, "collectedCount", "collected_count", "collect_count"))),
-            description=clean_text(note.get("desc"), 1200), locator=str(locator)[:1024])
+            description=clean_text(note.get("desc"), 1200), locator=str(locator)[:1024], tags=tags)
 
     def discover(self, topic, channel):
         if channel == "public":

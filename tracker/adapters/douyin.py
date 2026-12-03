@@ -4,7 +4,8 @@ from urllib.parse import quote
 from daily_sources import DOUYIN
 
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
-                   first, metric_count, parse_work_url, source_ts, unique_works, valid_id, work_url)
+                   field_tags, first, hashtags, metric_count, normalized_tags, parse_work_url, source_ts,
+                   unique_works, valid_id, work_url)
 from ..analytics import matches
 
 
@@ -39,6 +40,11 @@ class Douyin(PlatformAdapter):
         title = clean_text(row.get("desc") or row.get("title")) or key
         stats = row.get("statistics") or row.get("stats") or row
         author = row.get("author") or {}
+        tags = normalized_tags([
+            *field_tags(row, ("text_extra", "textExtra", "cha_list", "challenges", "tags"),
+                        ("hashtag_name", "hashtagName", "cha_name", "challenge_name", "name")),
+            *hashtags(row.get("desc"), row.get("title"), row.get("description")),
+        ])
         return NormalizedWork(self.platform, key, title, work_url(self.platform, key),
             str(first(author, "uid", "sec_uid", "secUid") or row.get("author_id") or ""),
             source_ts(first(row, "create_time", "createTime")),
@@ -46,7 +52,8 @@ class Douyin(PlatformAdapter):
                         likes=metric_count(first(stats, "digg_count", "diggCount", "like_count")),
                         comments=metric_count(first(stats, "comment_count", "commentCount")),
                         shares=metric_count(first(stats, "share_count", "shareCount")),
-                        collects=metric_count(first(stats, "collect_count", "collectCount"))), locator=locator)
+                        collects=metric_count(first(stats, "collect_count", "collectCount"))), locator=locator,
+            tags=tags)
 
     def _open(self, path, params=None, body=None):
         # The open platform uses an access-token header rather than a bearer header.

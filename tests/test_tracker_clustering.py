@@ -12,7 +12,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from tracker.adapters.base import MetricPoint, NormalizedWork
 from tracker.clustering import (CPU_MODEL, GPU_MODEL, LEXICAL_MODEL, QWEN_PREFIX, ZeroCostTopicEngine,
                                 align_centroids, clean_display_title, cluster_view, cohesive_groups, lexical_vectors,
-                                qwen_gpu_available, unit_vectors, zh_hashtag_tokenizer)
+                                document_text, qwen_gpu_available, unit_vectors, zh_hashtag_tokenizer)
 from tracker.db import CLUSTER_RESONANCE_COLUMNS, DAY, HOUR, Database, maintenance_status, now_ts
 from tracker.mcp_server import create_mcp
 from tracker.server import create_app
@@ -58,6 +58,14 @@ class TextTests(unittest.TestCase):
         self.assertIn("推理", tokens)
         self.assertNotIn("真的", tokens)
         self.assertNotIn("太强了", tokens)
+
+    def test_document_promotes_topic_tags_and_preserves_them_as_tokens(self):
+        work = {"title": "停电啦，还能做生意吗？【AI全民制作人】", "description": "浣熊开店",
+                "tags_json": '["AI萌宠故事", "喵星人", "浣熊", "AI Stories", "原创", "宠物·日常"]'}
+        doc = document_text(work)
+        self.assertEqual(doc.splitlines(), [work["title"], "#AI萌宠故事 #喵星人 #浣熊 #AI Stories# #原创 #宠物·日常#", "浣熊开店"])
+        self.assertEqual(zh_hashtag_tokenizer(doc)[:6], ["#ai萌宠故事", "#喵星人", "#浣熊", "#ai stories", "#原创", "#宠物·日常"])
+        self.assertEqual(document_text(work | {"tags_json": None, "description": ""}), work["title"])
 
 
 @unittest.skipIf(np is None, "install requirements-cluster.txt")
@@ -251,6 +259,25 @@ class PipelineTests(unittest.TestCase):
             saved = conn.execute("SELECT metrics_json FROM discovered_clusters WHERE cluster_id=?",
                                  (novel["cluster_id"],)).fetchone()[0]
             self.assertEqual(json.loads(saved)["window_end"], now + HOUR)
+
+    def test_embedding_cache_refreshes_only_changed_documents(self):
+        db, topic_id, now = self.data.db, self.data.topic_id, self.data.now
+        engine = self.data.engine
+        engine.run(topic_id, now=now)
+        self.encode.reset_mock()
+        key = "BV1AA4110005"
+        with db.connect(write=True) as conn:
+            title = conn.execute("SELECT title FROM tracked_works WHERE work_id=?", (key,)).fetchone()[0]
+            db.store_semantic_metadata(conn, NormalizedWork("B站", key, title, "", tags=("AI萌宠故事", "浣熊")))
+        second = engine.run(topic_id, now=now + HOUR)
+        self.assertEqual((second["embeddings_computed"], second["embeddings_cached"]), (1, 9))
+        self.encode.assert_called_once_with(CPU_MODEL, [f"{title}\n#AI萌宠故事 #浣熊"])
+        with db.connect() as conn:
+            updated, = conn.execute("SELECT work_id FROM work_embeddings WHERE sampled_at=?", (now + HOUR,))
+            self.assertEqual(updated["work_id"], key)
+        third = engine.run(topic_id, now=now + 2 * HOUR)
+        self.assertEqual((third["embeddings_computed"], third["embeddings_cached"]), (0, 10))
+        self.encode.assert_called_once()
 
     def test_additive_migration_preserves_existing_clusters_and_tracker_data(self):
         db, topic, now = self.data.db, self.data.topic, self.data.now

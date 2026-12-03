@@ -69,6 +69,9 @@ def main():
     model.add_argument("--gpu", "--prefer-gpu-qwen", dest="prefer_gpu_qwen", action="store_true", default=None,
                        help="优先尝试 Qwen GPU，失败时提示并回退（默认自动探测）")
     model.add_argument("--cpu", dest="prefer_gpu_qwen", action="store_false", help="使用 CPU 编码")
+    enrich = commands.add_parser("enrich-metadata", help="限速补全 B站作品的参与话题、标签与简介")
+    enrich.add_argument("--topic-id", required=True, type=int)
+    enrich.add_argument("--limit", type=int, default=250)
     clusters = commands.add_parser("clusters", help="查询共振总榜与分平台榜")
     members = commands.add_parser("cluster-works", help="读取子话题作品与全簇增量占比")
     history = commands.add_parser("work-history", help="读取作品采样、增量与小时斜率")
@@ -215,6 +218,12 @@ def main():
         parser.error("话题不存在")
     scheduler = Scheduler(db, vault, BrowserLogin(vault))
     try:
+        if args.command == "enrich-metadata":
+            if not 1 <= args.limit < 2**63:
+                parser.error("--limit 必须为正整数")
+            result = scheduler.enrich_metadata(args.topic_id, args.limit)
+            output(result)
+            return int(bool(result["stopped_reason"]))
         scheduler.schedule_maintenance()
         tasks = (scheduler.trigger_all(force=not args.due) if args.topic_id is None
                  else [scheduler.trigger(args.topic_id, force=not args.due)])

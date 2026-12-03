@@ -5,7 +5,8 @@ from urllib.parse import urlencode
 from daily_sources import WEIBO
 
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
-                   first, metric_count, parse_work_url, source_ts, unique_works, valid_id, work_url)
+                   field_tags, first, hashtags, metric_count, normalized_tags, parse_work_url, source_ts,
+                   unique_works, valid_id, work_url)
 
 
 class Weibo(PlatformAdapter):
@@ -18,10 +19,16 @@ class Weibo(PlatformAdapter):
         text = row.get("text_raw") or row.get("text")
         if not valid_id(self.platform, key) or not text or not isinstance(row.get("user"), dict):
             return None
+        tags = normalized_tags([
+            *field_tags(row, ("topic_struct", "topics", "tags"), ("topic_title", "topic_name", "tag_name", "name")),
+            *hashtags(row.get("text_raw"), row.get("text"), row.get("title"), row.get("description"),
+                      row.get("longTextContent")),
+        ])
         return NormalizedWork(self.platform, key, clean_text(text), work_url(self.platform, key),
             str(first(row["user"], "idstr", "id") or ""), source_ts(row.get("created_at")),
             MetricPoint(views=metric_count(row.get("view_count")), likes=metric_count(row.get("attitudes_count")),
-                        comments=metric_count(row.get("comments_count")), shares=metric_count(row.get("reposts_count"))))
+                        comments=metric_count(row.get("comments_count")), shares=metric_count(row.get("reposts_count"))),
+            tags=tags)
 
     def _open(self, path, params=None, body=None):
         params = dict(params or {})

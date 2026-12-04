@@ -3,7 +3,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
-from itertools import groupby
+from itertools import chain, groupby
 from urllib.parse import quote
 
 from boards import is_ai
@@ -79,7 +79,7 @@ def bucket_deltas(points, width, lower=0, upper=2**63-1, max_gap=MAX_GAP, *, inc
 
 def normalized_index(platform, row, width=HOUR):
     scale, views_weight, heat_scale = BASELINES[platform]
-    hourly_activity = (row["delta_engagement"] + views_weight * row["delta_views"]) / max(1, width / HOUR)
+    hourly_activity = (row["delta_engagement"] + views_weight * row["delta_views"]) / (width / HOUR)
     score = math.log1p(hourly_activity / scale)
     rank = row["board_best_rank"]
     if rank:
@@ -127,49 +127,44 @@ def work_buckets(conn, topic, platforms, width, lower=0, upper=2**63-1, *, obser
                 totals[ts].update({name: point[name] for name in METRICS if point[name] is not None})
         for value in totals.values():
             value["engagement"] = engagement(value)
-        yield work, totals, bucket_deltas(history, width, lower, upper, max_gap,
-                                          include_zero=include_creators or work["source"] == "legacy_import")
+        yield work, totals, bucket_deltas(history, width, lower, upper, max_gap, include_zero=True)
     for key in works:
         if key not in seen:
             yield works[key], {}, {}
 
 
-def calculate_buckets(conn, topic, granularity, lower=0, upper=2**63-1, platforms=None):
+def calculate_buckets(conn, topic, granularity, lower=0, upper=2**63-1, platforms=None, *, observed_through=None):
     platforms = topic["platforms"] if platforms is None else platforms
     width = WIDTHS[granularity]
     buckets = {}
     authors = defaultdict(Counter)
-    legacy_buckets = set()
-    for work, totals, growth in work_buckets(conn, topic, platforms, width, lower, upper):
+    observed_until = upper if observed_through is None else min(upper, observed_through + 1)
+    for work, totals, growth in work_buckets(conn, topic, platforms, width, lower, upper,
+                                            observed_through=observed_through):
         platform = work["platform"]
-        legacy = work["source"] == "legacy_import"
         for ts in totals.keys() | growth.keys():
             key = platform, ts
             row = buckets.setdefault(key, empty_bucket(*key))
             row["tracked_works"] += 1
             observed = totals.get(ts, {})
             increments = growth.get(ts, {})
-            if legacy:
-                legacy_buckets.add(key)
             for counter in COUNTERS:
                 total_key, delta_key = f"total_{counter}", f"delta_{counter}"
                 row[total_key] = row.get(total_key, 0) + (observed.get(counter) or 0)
                 row[delta_key] = row.get(delta_key, 0) + increments.get(counter, 0)
                 if observed.get(counter) is not None:
                     row["coverage"] |= COVERAGE[total_key]
-                    if not legacy:
-                        row["coverage"] |= COVERAGE[delta_key]
                 if counter in increments:
                     row["coverage"] |= COVERAGE[delta_key]
             if work["author"]:
                 authors[key][work["author"]] += 1
-        if lower <= work["added_at"] < upper and work["source"] == "discovery":
+        if lower <= work["added_at"] < observed_until and work["source"] == "discovery":
             key = platform, bucket_at(work["added_at"], width)
             buckets.setdefault(key, empty_bucket(*key))["new_works"] += 1
 
     for platform in platforms:
         boards = conn.execute("""SELECT ts,title,rank,heat FROM board_snapshots WHERE platform=? AND ts>=? AND ts<?
-            ORDER BY ts""", (platform, lower, upper))
+            ORDER BY ts""", (platform, lower, observed_until))
         for board in boards:
             if matches(board["title"], topic):
                 key = platform, bucket_at(board["ts"], width)
@@ -181,14 +176,16 @@ def calculate_buckets(conn, topic, granularity, lower=0, upper=2**63-1, platform
         counts = authors[key]
         row["active_authors"] = len(counts)
         row["top_author_share"] = max(counts.values()) / sum(counts.values()) if counts else 0
-        row["normalized_index"] = (None if key in legacy_buckets and not measurable_index(row)
-                                   else normalized_index(key[0], row, width))
+        row["normalized_index"] = normalized_index(key[0], row, max(HOUR, width)) if measurable_index(row) else None
     return sorted(buckets.values(), key=lambda row: (row["bucket_ts"], row["platform"]))
 
 
 def measurable_index(row):
-    return (row["coverage"] & (COVERAGE["delta_engagement"] | COVERAGE["delta_views"])
-            or row["board_best_rank"] is not None or row["board_max_heat"] is not None)
+    return row["coverage"] & (COVERAGE["delta_engagement"] | COVERAGE["delta_views"]) or has_board_signal(row)
+
+
+def has_board_signal(row):
+    return row["board_best_rank"] is not None or row["board_max_heat"] is not None
 
 
 def ingest_work_start(conn, topic, work, ts, source):
@@ -286,21 +283,38 @@ def curves(conn, topic, period, granularity, metric, platforms, now=None):
     now = now_ts() if now is None else now
     width = WIDTHS[granularity]
     lower = range_start(period, width, now)
+    current = bucket_at(now, width)
+    elapsed = now - current
     if granularity != "raw":
-        rows = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=? AND granularity=? AND bucket_ts>=?
-            ORDER BY bucket_ts""", (topic["id"], granularity, lower))
+        complete = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=? AND granularity=?
+            AND bucket_ts>=? AND bucket_ts<? ORDER BY bucket_ts""", (topic["id"], granularity, lower, current))
+        # Aggregates can include a later sample. Only use observations available at now for the open bucket.
+        pending = calculate_buckets(conn, topic, granularity, current, current + width, platforms,
+                                    observed_through=now)
+        rows = chain(complete, pending)
     else:
-        rows = calculate_buckets(conn, topic, granularity, lower, platforms=platforms)
+        rows = calculate_buckets(conn, topic, granularity, lower, now + 1, platforms, observed_through=now)
     series = {platform: [] for platform in platforms}
     field = "board_best_rank" if metric == "board_rank" else metric
+    delta_metric = field.startswith("delta_")
+    bit = COVERAGE.get(field)
     for row in rows:
-        if row["platform"] in series:
-            bit = COVERAGE.get(field)
-            # Delta curve clients historically receive zero at a snapshot-only point.
-            if field.startswith("delta_"):
-                bit |= COVERAGE[field.replace("delta_", "total_", 1)]
-            value = row[field] if bit is None or row["coverage"] & bit else None
-            series[row["platform"]].append({"ts": row["bucket_ts"], "value": value})
+        platform, ts = row["platform"], row["bucket_ts"]
+        if platform not in series:
+            continue
+        value = row[field] if bit is None or row["coverage"] & bit else None
+        if field == "normalized_index" and not measurable_index(row):
+            value = None
+        if ts == current and value is not None and (delta_metric or field == "normalized_index"):
+            if granularity == "hour" and (elapsed < 600 or not (row["delta_engagement"] or has_board_signal(row))):
+                value = None
+            elif field == "normalized_index" and granularity != "raw":
+                minimum = 600 if granularity == "hour" else HOUR
+                if elapsed < minimum and not has_board_signal(row):
+                    value = None
+                else:
+                    value = normalized_index(platform, row, max(minimum, elapsed))
+        series[platform].append({"ts": ts, "value": value})
     peak_series = series if metric != "board_rank" else {
         p: [{"ts": point["ts"], "value": 1/point["value"] if point["value"] else None} for point in points]
         for p, points in series.items()

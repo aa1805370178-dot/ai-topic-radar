@@ -8,8 +8,9 @@ from pathlib import Path
 from radar import SCHEMA as LEGACY_SCHEMA
 from tracker import METRICS, PLATFORMS, ROOT, engagement
 from tracker.adapters.base import BoardEntry, MetricPoint, NormalizedWork
-from tracker.analytics import (MAX_GAP, aggregate_topic, bucket_deltas, counter_deltas, curves,
+from tracker.analytics import (COVERAGE, MAX_GAP, aggregate_topic, bucket_deltas, counter_deltas, curves,
                                detect_peaks, empty_bucket, list_works, normalized_index, topic_summary)
+from tracker.clustering import traffic_rollup
 from tracker.creator_metrics import LIFECYCLE_LABELS, TopicDynamics, lifecycle_stage
 from tracker.db import DAY, HOUR, Database
 
@@ -160,8 +161,83 @@ class TrackerAnalyticsTests(unittest.TestCase):
                 for ts in (trailing + 1, trailing + 10):
                     db.store_metric(conn, "B站", "legacy-0", ts, MetricPoint(comments=5), "resample")
                 aggregate_topic(conn, topic)
-                result = curves(conn, topic, "all", "hour", "normalized_index", ["B站"], trailing + 10)
+                result = curves(conn, topic, "all", "hour", "normalized_index", ["B站"], trailing + HOUR)
                 self.assertEqual(result["series"]["B站"][-1], {"ts": trailing, "value": 0.0})
+
+    def test_current_hour_distinguishes_snapshots_zero_growth_and_partial_rate(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        db = Database(Path(folder) / "test.sqlite")
+        db.initialize()
+        topic = db.topics()[0]
+        current = 100 * DAY
+        platform = "B站"
+        with db.connect(write=True) as conn:
+            def series(metric, elapsed):
+                result = curves(conn, topic, "all", "hour", metric, [platform], current + elapsed)
+                return {point["ts"]: point["value"] for point in result["series"][platform]}
+
+            db.attach(conn, topic["id"], NormalizedWork(platform, "flat", "AI", ""), current - HOUR)
+            for ts in (current - HOUR, current):
+                db.store_metric(conn, platform, "flat", ts, MetricPoint(likes=20), "resample")
+            db.attach(conn, topic["id"], NormalizedWork(platform, "new", "AI", ""), current + 30)
+            db.store_metric(conn, platform, "new", current + 30, MetricPoint(likes=50), "discovery")
+            aggregate_topic(conn, topic)
+            row = conn.execute("""SELECT coverage, normalized_index FROM topic_timeseries
+                WHERE topic_id=? AND platform=? AND granularity='hour' AND bucket_ts=?""",
+                               (topic["id"], platform, current)).fetchone()
+            self.assertTrue(row["coverage"] & COVERAGE["total_engagement"])
+            self.assertFalse(row["coverage"] & COVERAGE["delta_engagement"])
+            self.assertIsNone(row["normalized_index"])
+            for metric in ("normalized_index", "delta_engagement"):
+                self.assertEqual(series(metric, 55 * 60), {current - HOUR: 0.0, current: None})
+            self.assertEqual(series("total_engagement", 55 * 60)[current], 70)
+
+            db.store_metric(conn, platform, "flat", current + 60, MetricPoint(likes=20), "resample")
+            aggregate_topic(conn, topic)
+            for metric in ("normalized_index", "delta_engagement"):
+                self.assertIsNone(series(metric, 55 * 60)[current])
+                self.assertEqual(series(metric, HOUR)[current], 0.0)
+
+            db.store_metric(conn, platform, "flat", current + 120, MetricPoint(likes=22), "resample")
+            db.store_metric(conn, platform, "flat", current + 55 * 60, MetricPoint(likes=75), "resample")
+            aggregate_topic(conn, topic)
+            for metric in ("normalized_index", "delta_engagement"):
+                for elapsed in (120, 599):
+                    self.assertIsNone(series(metric, elapsed)[current])
+            self.assertEqual(series("delta_engagement", 600)[current], 2)
+            self.assertEqual(series("delta_engagement", 55 * 60)[current], 55)
+            hourly = empty_bucket(platform, current) | {"delta_engagement": 60}
+            self.assertAlmostEqual(series("normalized_index", 55 * 60)[current], normalized_index(platform, hourly))
+
+    def test_current_utc_day_normalizes_by_elapsed_hours(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        db = Database(Path(folder) / "test.sqlite")
+        db.initialize()
+        topic = db.topics()[0]
+        current = 100 * DAY
+        with db.connect(write=True) as conn:
+            work = NormalizedWork("B站", "daily", "AI", "")
+            db.attach(conn, topic["id"], work, current - DAY)
+            for ts, likes in ((current - DAY, 0), (current, 240), (current + HOUR, 250), (current + 2 * HOUR, 260)):
+                db.store_metric(conn, work.platform, work.work_id, ts, MetricPoint(likes=likes), "resample")
+            aggregate_topic(conn, topic)
+            result = curves(conn, topic, "all", "day", "normalized_index", [work.platform], current + 2 * HOUR)
+            previous, today = result["series"][work.platform]
+            self.assertGreater(today["value"], 0)
+            self.assertAlmostEqual(today["value"], previous["value"])
+
+    def test_cluster_sparkline_omits_unmeasured_current_hour(self):
+        current = 100 * DAY
+        key = ("B站", "work")
+        totals = {current - HOUR: {"likes": 4}, current: {"likes": 5}}
+        changes = {current - HOUR: {"engagement": 1}}
+        histories = {key: ({"platform": "B站", "author": "作者"}, totals, changes)}
+        for now in (current + 600, current + HOUR):
+            series, _, _ = traffic_rollup(histories, [key], now)
+            self.assertEqual([point[0] for point in series], [current - HOUR])
+        changes[current] = {"engagement": 0}
+        series, _, _ = traffic_rollup(histories, [key], current + 600)
+        self.assertEqual(series[-1][:2], (current, 0))
 
     def test_engagement_nulls_zero_and_weights(self):
         self.assertIsNone(engagement({"views": 120}))
@@ -199,7 +275,7 @@ class TrackerAnalyticsTests(unittest.TestCase):
                 db.store_metric(conn, "B站", "work", start+7*DAY, MetricPoint(comments=7), "public")
                 aggregate_topic(conn, topic)
                 result = curves(conn, topic, "all", "day", "delta_comments", ["B站"])
-                self.assertEqual([p["value"] for p in result["series"]["B站"]], [1]*7+[0])
+                self.assertEqual([p["value"] for p in result["series"]["B站"]], [1]*7+[None])
 
     def test_index_strictly_increases_with_activity(self):
         for platform in PLATFORMS:
@@ -283,10 +359,11 @@ class TrackerAnalyticsTests(unittest.TestCase):
                     rows = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=?
                                            ORDER BY granularity, bucket_ts""", (topic["id"],)).fetchall()
                     self.assertEqual([row["granularity"] for row in rows], ["day", "hour", "hour"])
-                    for row in rows:
+                    for row in rows[:-1]:
                         width = DAY if row["granularity"] == "day" else HOUR
                         expected = normalized_index("B站", row, width)
                         self.assertEqual(row["normalized_index"], expected)
+                    self.assertIsNone(rows[-1]["normalized_index"])
 
     def test_hour_day_raw_and_drilldown_match_metric_inputs(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -310,7 +387,7 @@ class TrackerAnalyticsTests(unittest.TestCase):
                 views = curves(conn, topic, "all", "hour", "delta_views", ["B站"])
                 self.assertEqual([point["value"] for point in hourly["series"]["B站"]], [5, 5])
                 self.assertEqual(daily["series"]["B站"], [{"ts": start, "value": 10}])
-                self.assertEqual([point["value"] for point in raw["series"]["B站"]], [None, 0, 10])
+                self.assertEqual([point["value"] for point in raw["series"]["B站"]], [None, None, 10])
                 self.assertEqual(rank["series"]["微博"][0]["value"], 2)
                 self.assertEqual(rank["peaks"][0]["value"], 2)
                 self.assertTrue(all(point["value"] is None for point in views["series"]["B站"]))

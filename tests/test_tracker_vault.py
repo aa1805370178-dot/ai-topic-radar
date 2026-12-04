@@ -15,7 +15,7 @@ from tracker.adapters.base import AuthCheckResult, MetricPoint, NormalizedWork, 
 from tracker.adapters.public_boards import fetch_public_boards
 from tracker.db import HOUR, Database, now_ts
 from tracker.scheduler import METADATA_REQUEST_INTERVAL, Scheduler
-from tracker.vault import BrowserLogin, Vault, VaultError
+from tracker.vault import BrowserLogin, LoginBrowser, Vault, VaultError
 
 
 class TrackerVaultTests(unittest.TestCase):
@@ -88,6 +88,126 @@ class TrackerVaultTests(unittest.TestCase):
                 break
             time.sleep(.01)
         self.fail(f"Browser did not reach {state}: {result}")
+
+    def xiaohongshu_browser(self):
+        manager = BrowserLogin(self.vault)
+        self.addCleanup(manager.close)
+        profile = self.vault.profiles / "xiaohongshu"
+        profile.mkdir(parents=True)
+        page = Mock(url="https://www.xiaohongshu.com/explore")
+        page.content.return_value = "<html>小红书</html>"
+        page.goto.return_value = Mock(url=page.url, status=200)
+        page.evaluate.return_value = None
+        page.get_by_text.return_value.first.is_visible.return_value = False
+        context = Mock()
+        context.new_page.return_value = page
+        launch = self.enterContext(patch("tracker.vault.browser_context"))
+        launch.return_value.__enter__.return_value = context
+        return manager, profile, page, launch
+
+    def test_open_preempts_active_xiaohongshu_collector_and_cleans_stale_locks(self):
+        manager, profile, page, launch = self.xiaohongshu_browser()
+        platform = "小红书"
+        waiting = threading.Event()
+        lockfiles = [profile / name for name in ("SingletonLock", "SingletonCookie", "SingletonSocket")]
+        for path in lockfiles:
+            path.touch()
+
+        def state(session, status, message):
+            original_state(session, status, message)
+            if message == "正在暂停后台采集并打开登录浏览器…":
+                waiting.set()
+
+        @contextmanager
+        def login(directory, url, stop):
+            self.assertEqual(directory, profile)
+            self.assertEqual(url, page.url)
+            self.assertFalse(any(path.exists() for path in lockfiles))
+            self.assertFalse(manager.is_login_requested(platform))
+            launch.return_value.__exit__.assert_called_once()
+            yield LoginBrowser(Mock(), Mock(), lambda: not stop.wait(.01))
+
+        original_state = manager._state
+        with (Xiaohongshu(self.vault, manager) as adapter,
+              patch.object(manager, "_state", side_effect=state),
+              patch("tracker.vault.login_context", login)):
+            adapter.page_data(page.url, "browser")
+            self.assertTrue(manager.profile_locks[platform].locked())
+            manager.manage(platform, "open")
+            self.assertTrue(waiting.wait(2))
+            self.assertTrue(manager.is_login_requested(platform))
+            with self.assertRaisesRegex(Unavailable, "用户正在登录") as raised:
+                adapter.discover({"keywords": ["AI"]}, "browser")
+            self.assertTrue(raised.exception.blocked)
+            page.goto.assert_called_once()
+            page.close.assert_called_once()
+            self.wait_for_browser(manager, platform, "ready")
+            self.assertTrue(manager.profile_locks[platform].locked())
+            manager.close()
+        self.assertFalse(manager.profile_locks[platform].locked())
+        self.assertFalse(manager.is_login_requested(platform))
+
+    def test_xiaohongshu_browser_breaker_releases_after_three_failed_resamples(self):
+        manager, _, page, launch = self.xiaohongshu_browser()
+        self.vault.save("小红书", {"cookie": "web_session=fixture"})
+        page.expect_response.return_value.__enter__ = Mock(return_value=SimpleNamespace(value=None))
+        page.expect_response.return_value.__exit__ = Mock()
+        with (Xiaohongshu(self.vault, manager) as adapter,
+              patch.object(adapter, "http", return_value="<html>无作品计数</html>")):
+            for i in range(4):
+                result = adapter.collect("resample", {"work_id": f"{i:024x}"})
+                self.assertFalse(result.ok)
+                self.assertEqual(("resample", "browser") in adapter.blocked, i >= 2)
+                self.assertEqual(manager.profile_locks["小红书"].locked(), i < 2)
+                if i == 2:
+                    self.assertTrue(any("连续 3 次" in note for note in result.notes))
+            self.assertEqual(page.goto.call_count, 3)
+            page.close.assert_called_once()
+            launch.return_value.__exit__.assert_called_once()
+
+    def test_successful_browser_resample_prevents_zero_success_breaker(self):
+        manager, _, page, _ = self.xiaohongshu_browser()
+        self.vault.save("小红书", {"cookie": "web_session=fixture"})
+        work = {"work_id": "a" * 24}
+        response = Mock(url=page.url, status=200)
+        response.json.side_effect = [{"note_id": work["work_id"], "title": "AI", "liked_count": 3}] + [{}] * 3
+        with (Xiaohongshu(self.vault, manager) as adapter,
+              patch.object(adapter, "http", return_value="<html></html>"),
+              patch.object(adapter, "navigate_for_response", return_value=response)):
+            self.assertEqual(adapter.collect("resample", work).adapter, "browser")
+            for _ in range(3):
+                self.assertFalse(adapter.collect("resample", work).ok)
+            self.assertNotIn(("resample", "browser"), adapter.blocked)
+            self.assertTrue(manager.profile_locks["小红书"].locked())
+
+    def test_xiaohongshu_auth_wall_releases_browser_on_first_failure(self):
+        manager, _, page, _ = self.xiaohongshu_browser()
+        url = page.url
+        payloads = [{"code": code} for code in (-100, -101, 300011, "300012")]
+        payloads.append({"success": True, "data": {"guest": True}})
+        cases = [(200, url, payload, 200, False) for payload in payloads]
+        cases += [(200, url, {}, status, False) for status in (401, 403, 461, 471)]
+        cases += [(200, url + "/login", {}, 200, False), (403, url, {}, 200, False), (200, url, {}, 200, True)]
+        for nav_status, nav_url, payload, api_status, wall in cases:
+            with self.subTest(status=nav_status, url=nav_url, payload=payload, api=api_status, wall=wall):
+                page.reset_mock()
+                page.goto.return_value = Mock(url=nav_url, status=nav_status)
+                response = Mock(url=url, status=api_status)
+                response.json.return_value = payload
+                pending = page.expect_response.return_value
+                pending.__enter__ = Mock(return_value=SimpleNamespace(value=response))
+                pending.__exit__ = Mock(return_value=False)
+                page.get_by_text.return_value.first.is_visible.return_value = wall
+                with Xiaohongshu(self.vault, manager) as adapter:
+                    with self.assertRaisesRegex(Unavailable, "小红书登录已失效") as raised:
+                        adapter.resample({"work_id": "a" * 24}, "browser")
+                    self.assertTrue(raised.exception.blocked)
+                    self.assertFalse(manager.profile_locks["小红书"].locked())
+                    self.assertIsNone(adapter.browser_page)
+                    page.close.assert_called_once()
+                    page.evaluate.assert_not_called()
+                    if nav_url != url or nav_status != 200:
+                        response.json.assert_not_called()
 
     def test_browser_login_falls_back_to_persistent_profile_and_syncs_cookie(self):
         page = Mock()

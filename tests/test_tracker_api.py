@@ -223,12 +223,33 @@ class TrackerAPITests(unittest.TestCase):
 
         ingest(base, 10)
         ingest(base + 2 * HOUR, 30)
-        self.assertEqual(curve("hour"), {base: 10, base + HOUR: 10, base + 2 * HOUR: 0})
+        self.assertEqual(curve("hour"), {base: 10, base + HOUR: 10, base + 2 * HOUR: None})
         ingest(base + HOUR, 14)
-        self.assertEqual(curve("hour"), {base: 4, base + HOUR: 16, base + 2 * HOUR: 0})
-        self.assertEqual(curve("raw"), {base: 0, base + HOUR: 4, base + 2 * HOUR: 16})
+        self.assertEqual(curve("hour"), {base: 4, base + HOUR: 16, base + 2 * HOUR: None})
+        self.assertEqual(curve("raw"), {base: None, base + HOUR: 4, base + 2 * HOUR: 16})
         day = base // DAY * DAY
         self.assertEqual(curve("day"), {day: 4, day + DAY: 16})
+
+    def test_hourly_curve_api_keeps_measured_zero_and_skips_early_growth(self):
+        topic_id = self.post_topic().json()["id"]
+        path = f"/api/topics/{topic_id}"
+        current = now_ts() // HOUR * HOUR - 2 * HOUR
+        works = [{"platform": "B站", "work_id": WORK_ID, "title": "AI 作品", "ts": ts, "likes": likes}
+                 for ts, likes in ((current - HOUR, 10), (current, 10), (current + 120, 12), (current + 3300, 65))]
+        response = self.client.post(path + "/ingest", json={"works": works})
+        self.assertEqual(response.status_code, 200, response.text)
+        for metric in ("normalized_index", "delta_engagement"):
+            for elapsed in (120, 3300):
+                with self.subTest(metric=metric, elapsed=elapsed), patch("tracker.analytics.now_ts", return_value=current + elapsed):
+                    response = self.client.get(path + "/curves", params={"metric": metric})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    previous, trailing = response.json()["series"]["B站"]
+                    self.assertEqual(previous, {"ts": current - HOUR, "value": 0.0})
+                    self.assertEqual(trailing["ts"], current)
+                    if elapsed == 120:
+                        self.assertIsNone(trailing["value"])
+                    else:
+                        self.assertGreater(trailing["value"], 0)
 
     def test_ingest_boards_and_metadata_only_work(self):
         topic_id = self.post_topic().json()["id"]
@@ -311,9 +332,10 @@ class TrackerAPITests(unittest.TestCase):
         self.assertEqual(self.client.post(path+"/sample").json()["task_id"], task_id)
         self.blocker.set()
         self.assertEqual(self.wait_task(task_id)["state"], "completed")
-        payload = self.client.get(path+"/curves", params={"range": "24h", "metric": "delta_comments",
-                                  "platforms": "B站"}).json()
-        points = payload["series"]["B站"]
+        with patch("tracker.analytics.now_ts", return_value=now_ts() + HOUR):
+            payload = self.client.get(path+"/curves", params={"range": "24h", "metric": "delta_comments",
+                                      "platforms": "B站"}).json()
+        points = [point for point in payload["series"]["B站"] if point["value"] is not None]
         self.assertAlmostEqual(sum(point["value"] for point in points), 20)
         bucket = max(points, key=lambda point: point["value"])["ts"]
         result = self.client.get(path+"/works", params={"bucket_ts": bucket, "platform": "B站",

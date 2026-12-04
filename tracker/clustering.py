@@ -155,10 +155,12 @@ def traffic_rollup(histories, keys, now):
     authors = defaultdict(set)
     platform_scores = Counter()
     current = bucket_at(now, HOUR)
+    last_measured = -1
     growth = Counter()
     for key in keys:
         work, totals, deltas = histories[key]
         platform = work["platform"]
+        last_measured = max(last_measured, max(deltas, default=-1))
         for ts in totals.keys() | deltas.keys():
             changes = deltas.get(ts, {})
             row = buckets[ts].setdefault(platform, empty_bucket(platform, ts))
@@ -168,6 +170,8 @@ def traffic_rollup(histories, keys, now):
                 authors[ts].add(author)
     series = []
     for ts, platforms in sorted(buckets.items()):
+        if ts > last_measured:
+            break
         scores = {platform: normalized_index(platform, row) for platform, row in platforms.items()}
         deltas = [sum(row[f"delta_{metric}"] for row in platforms.values())
                   for metric in ("engagement", "views", "comments")]

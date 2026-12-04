@@ -460,6 +460,30 @@ def login_context(profile, url, stop):
         stop_windows_browser(process)
 
 
+def clear_stale_profile_locks(profile):
+    lockfile = profile / "SingletonLock"
+    if os.name == "posix" and lockfile.is_symlink():
+        # Chromium's POSIX lock is a symlink to hostname-pid. Keep foreign or live locks.
+        try:
+            host, _, pid = os.readlink(lockfile).rpartition("-")
+            if host != socket.gethostname() or not pid.isdecimal() or int(pid) <= 0:
+                return
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            pass
+        except (OSError, OverflowError):
+            return
+        else:
+            return
+    try:
+        lockfile.unlink(missing_ok=True)
+    except OSError:
+        return
+    for name in ("SingletonCookie", "SingletonSocket"):
+        with suppress(OSError):
+            (profile / name).unlink()
+
+
 class BrowserLogin:
     """Playwright runs on one owning thread per interactive platform session."""
 
@@ -468,6 +492,10 @@ class BrowserLogin:
         self.lock = threading.Lock()
         self.sessions = {}
         self.profile_locks = {platform: threading.Lock() for platform in PLATFORMS}
+        self.login_requested = {platform: threading.Event() for platform in PLATFORMS}
+
+    def is_login_requested(self, platform):
+        return self.login_requested[platform].is_set()
 
     def manage(self, platform, action):
         with self.lock:
@@ -494,16 +522,29 @@ class BrowserLogin:
             session.update(state=state, message=message)
 
     def _login(self, platform, session):
+        requested = self.login_requested[platform]
+        requested.set()
         domain, url = SITES[platform]
         lock = self.profile_locks[platform]
-        if not lock.acquire(blocking=False):
-            self._state(session, "error", "浏览器配置正在采集中，请稍后重试")
-            return
+        acquired = False
         try:
+            acquired = lock.acquire(blocking=False)
+            if not acquired:
+                self._state(session, "opening", "正在暂停后台采集并打开登录浏览器…")
+                acquired = lock.acquire(timeout=12)
+                if not acquired:
+                    self._state(session, "error", "浏览器配置正在采集中，请稍后重试")
+                    return
+            requested.clear()
             stored = False
             from playwright.sync_api import Error
 
-            with login_context(self.vault.profiles / PLATFORMS[platform], url, session["stop"]) as browser:
+            if session["stop"].is_set():
+                self._state(session, "closed", "浏览器已关闭")
+                return
+            profile = self.vault.profiles / PLATFORMS[platform]
+            clear_stale_profile_locks(profile)
+            with login_context(profile, url, session["stop"]) as browser:
                 if browser is not None and not session["stop"].is_set():
                     self._state(session, "ready", "请在浏览器完成登录，再点击保存并同步 Cookie")
                 while browser is not None and not session["stop"].is_set():
@@ -547,7 +588,9 @@ class BrowserLogin:
         except Exception:
             self._state(session, "error", "无法打开本地 Chrome／Edge，或浏览器配置正在使用")
         finally:
-            lock.release()
+            requested.clear()
+            if acquired:
+                lock.release()
 
     @contextmanager
     def verifying_cookie(self, cookie, *, urls):
@@ -568,9 +611,11 @@ class BrowserLogin:
         if not profile.is_dir():
             raise VaultError("尚无浏览器登录配置")
         lock = self.profile_locks[platform]
-        if not lock.acquire(blocking=False):
+        if self.is_login_requested(platform) or not lock.acquire(blocking=False):
             raise VaultError("浏览器登录窗口正在使用配置")
         try:
+            if self.is_login_requested(platform):
+                raise VaultError("浏览器登录窗口正在使用配置")
             with browser_context(profile, headless=True) as context:
                 yield context
         finally:

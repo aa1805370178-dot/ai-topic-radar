@@ -66,7 +66,7 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                                  (2, 2, 1))
                 self.assertGreater(ingest["timeseries_updated"], 0)
                 curve = await call("topic_curves", topic_id=topic_id, metric="delta_comments", granularity="raw")
-                self.assertEqual(curve["series"]["B站"], [{"ts": ts, "value": 0}, {"ts": ts + HOUR, "value": 3}])
+                self.assertEqual(curve["series"]["B站"], [{"ts": ts, "value": None}, {"ts": ts + HOUR, "value": 3}])
                 for arguments in ({}, {"works": [work | {"views": "4"}]}, {"works": [], "boards": []}):
                     result = await client.call_tool("radar_ingest_metrics", {"topic_id": topic_id} | arguments)
                     self.assertTrue(result.isError)

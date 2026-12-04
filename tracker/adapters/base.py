@@ -3,7 +3,7 @@ import html
 import json
 import logging
 import re
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
@@ -211,7 +211,10 @@ class PlatformAdapter:
         self.stack = ExitStack()
         self.session = self.stack.enter_context(requests.Session())
         self.session.headers["User-Agent"] = USER_AGENT
+        self.browser_stack = ExitStack()
         self.browser_page = None
+        self.browser_resample_failures = 0
+        self.browser_resample_succeeded = False
 
     def _credentials(self, platform):
         try:
@@ -223,7 +226,24 @@ class PlatformAdapter:
         return self
 
     def __exit__(self, *args):
-        self.stack.close()
+        try:
+            self.release_browser()
+        finally:
+            self.stack.close()
+
+    def release_browser(self):
+        page, self.browser_page = self.browser_page, None
+        try:
+            if page is not None:
+                with suppress(Exception):
+                    page.close()
+        finally:
+            self.browser_stack.close()
+
+    def check_browser_preemption(self):
+        if self.browser and self.browser.is_login_requested(self.platform):
+            self.release_browser()
+            raise Unavailable("用户正在登录，已暂停后台浏览器采集", blocked=True)
 
     def http(self, url, *, params=None, credential=None, body=None, raw=False):
         headers = {"Referer": self.home} if self.home else {}
@@ -253,36 +273,68 @@ class PlatformAdapter:
         return result.get("data")
 
     @staticmethod
-    def navigate_for_response(page, url, matches):
+    def navigate_for_response(page, url, matches, *, check_navigation=None):
         with page.expect_response(matches, timeout=8500) as pending:
-            page.goto(url, wait_until="domcontentloaded", timeout=10000)
+            response = page.goto(url, wait_until="domcontentloaded", timeout=10000)
+            if check_navigation and response is not None:
+                check_navigation(response)
         return pending.value
 
-    def page_data(self, url, channel, response_path=None, *, check_page=None):
-        page = embedded = None
-        if channel != "browser":
-            text = self.http(url, raw=True, credential=channel)
+    def check_browser_response(self, response):
+        pass
+
+    def browser_response_data(self, response):
+        self.check_browser_response(response)
+        return response.json()
+
+    def _browser_page_data(self, url, response_path, check_page):
+        self.check_browser_preemption()
+        if self.browser_page is None:
+            try:
+                context = self.browser_stack.enter_context(self.browser.collecting(self.platform))
+                self.browser_page = context.new_page()
+            except Exception:
+                self.release_browser()
+                self.check_browser_preemption()
+                raise Unavailable("浏览器配置不可用", blocked=True) from None
+        self.check_browser_preemption()
+        page = self.browser_page
+        embedded = None
+        if response_path:
+            try:
+                response = self.navigate_for_response(page, url, lambda r: response_path in urlsplit(r.url).path,
+                                                      check_navigation=self.check_browser_response)
+                self.check_browser_preemption()
+                embedded = self.browser_response_data(response)
+            except Unavailable:
+                raise
+            except Exception:
+                pass
         else:
-            if self.browser_page is None:
-                try:
-                    context = self.stack.enter_context(self.browser.collecting(self.platform))
-                    self.browser_page = context.new_page()
-                except Exception:
-                    raise Unavailable("浏览器配置不可用", blocked=True) from None
-            page = self.browser_page
-            if response_path:
-                try:
-                    response = self.navigate_for_response(page, url, lambda r: response_path in urlsplit(r.url).path)
-                    embedded = response.json()
-                except Exception:
-                    pass
-            else:
-                page.goto(url, wait_until="domcontentloaded", timeout=10000)
-            text = page.content()
+            response = page.goto(url, wait_until="domcontentloaded", timeout=10000)
+            if response is not None:
+                self.check_browser_response(response)
+        self.check_browser_preemption()
+        text = page.content()
         if check_page:
             check_page(text, page)
-        if page is not None and embedded is None:
+        if embedded is None:
             embedded = page.evaluate("() => window.__INITIAL_STATE__ ?? window._ROUTER_DATA ?? null")
+        return text, embedded
+
+    def page_data(self, url, channel, response_path=None, *, check_page=None):
+        embedded = None
+        if channel != "browser":
+            text = self.http(url, raw=True, credential=channel)
+            if check_page:
+                check_page(text, None)
+        else:
+            try:
+                text, embedded = self._browser_page_data(url, response_path, check_page)
+            except Unavailable as exc:
+                if exc.blocked:
+                    self.release_browser()
+                raise
         page_meta = PublicMetadata()
         page_meta.feed(text)
         return [embedded, *page_meta.page_data, *page_meta.jsonld]
@@ -304,6 +356,12 @@ class PlatformAdapter:
         notes = []
         empty_channel = None
         for channel in self.channels(stage):
+            if channel == "browser" or self.browser_page is not None:
+                try:
+                    self.check_browser_preemption()
+                except Unavailable as exc:
+                    notes.append(f"browser：{exc}")
+                    self.blocked.add((stage, "browser"))
             if channel == "cookie_missing":
                 notes.append("未配置网页登录")
                 continue
@@ -325,9 +383,22 @@ class PlatformAdapter:
                 notes.append(f"{channel}：采集失败")
             else:
                 if items:
+                    if stage == "resample" and channel == "browser":
+                        self.browser_resample_succeeded = True
                     return Collection(items, channel, tuple(notes), True)
                 empty_channel = channel
                 notes.append(f"{channel}：没有匹配数据")
+            finally:
+                if self.browser_page is not None and self.browser and self.browser.is_login_requested(self.platform):
+                    self.release_browser()
+            if channel == "browser":
+                if stage == "resample" and not self.browser_resample_succeeded:
+                    self.browser_resample_failures += 1
+                    if self.browser_resample_failures == 3 and (stage, channel) not in self.blocked:
+                        self.blocked.add((stage, channel))
+                        notes.append("browser：连续 3 次回访未取得数据，已暂停本轮浏览器回访")
+                if (stage, channel) in self.blocked:
+                    self.release_browser()
         return Collection([], empty_channel or "unavailable", tuple(notes), empty_channel is not None)
 
     def board(self, now, channel):

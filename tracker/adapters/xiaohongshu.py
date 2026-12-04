@@ -1,4 +1,5 @@
-from urllib.parse import quote, urlencode
+import re
+from urllib.parse import quote, urlencode, urlsplit
 
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
                    field_tags, first, hashtags, metric_count, normalized_tags, source_ts, unique_works, valid_id,
@@ -6,6 +7,11 @@ from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, cl
 
 API_HOME = "https://edith.xiaohongshu.com/"
 USER_ME = API_HOME + "api/sns/web/v2/user/me"
+AUTH_ERROR = "小红书登录已失效，请重新打开浏览器登录"
+AUTH_CODES = {"-100", "-101", "300011", "300012"}
+AUTH_STATUSES = {401, 403, 461, 471}
+AUTH_PATHS = {"login", "website-login", "captcha", "verify"}
+AUTH_PROMPT = re.compile(r"^(?:请先登录|请登录后查看|登录后查看(?:更多内容)?|请完成(?:安全)?验证|安全验证|访问受限)[！。]?$")
 
 
 class Xiaohongshu(PlatformAdapter):
@@ -13,6 +19,26 @@ class Xiaohongshu(PlatformAdapter):
     platform_slug = "xiaohongshu"
     uses_browser = True
     home = "https://www.xiaohongshu.com/"
+
+    @staticmethod
+    def _auth_url(url):
+        return not AUTH_PATHS.isdisjoint(urlsplit(url).path.lower().split("/"))
+
+    def check_browser_response(self, response):
+        if response.status in AUTH_STATUSES or self._auth_url(response.url):
+            raise Unavailable(AUTH_ERROR, blocked=True)
+
+    def browser_response_data(self, response):
+        document = super().browser_response_data(response)
+        if isinstance(document, dict):
+            data = document.get("data")
+            if str(document.get("code")) in AUTH_CODES or (isinstance(data, dict) and data.get("guest") is True):
+                raise Unavailable(AUTH_ERROR, blocked=True)
+        return document
+
+    def _check_web_page(self, _html, page):
+        if page is not None and (self._auth_url(page.url) or page.get_by_text(AUTH_PROMPT).first.is_visible()):
+            raise Unavailable(AUTH_ERROR, blocked=True)
 
     def normalize(self, row):
         note = row.get("noteCard") or row.get("note_card") or row.get("note") or row
@@ -48,11 +74,14 @@ class Xiaohongshu(PlatformAdapter):
             return items
         items = []
         for query in topic.get("search_keywords", topic["keywords"]):
+            if channel == "browser":
+                self.check_browser_preemption()
             if channel == "tikhub":
                 data = self.tik("xiaohongshu/app_v2/search_notes",
                                 params={"keyword": query, "page": 1, "sort_type": "general", "time_filter": "不限"})
             else:
-                data = self.page_data(self.home+"search_result?keyword="+quote(query), channel, "/search/notes")
+                data = self.page_data(self.home+"search_result?keyword="+quote(query), channel, "/search/notes",
+                                      check_page=self._check_web_page)
                 if not self.works_from(data, 1):
                     raise Unavailable("搜索页未提供作品数据，可能要求登录")
             items.extend(self.works_from(data, 10))
@@ -66,7 +95,7 @@ class Xiaohongshu(PlatformAdapter):
             url = work_url(self.platform, key)
             if work.get("locator"):
                 url += "?"+urlencode({"xsec_token": work["locator"], "xsec_source": "pc_search"})
-            data = self.page_data(url, channel, "/web/v1/feed")
+            data = self.page_data(url, channel, "/web/v1/feed", check_page=self._check_web_page)
         return self.select_work(data, key)
 
     def verify_cookie(self):

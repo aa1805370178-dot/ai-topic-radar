@@ -241,7 +241,8 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual((record["model_name"], record["dim"], len(record["vector"])), (CPU_MODEL, 3, 12))
             self.assertIn("小说创作和人物写作", record["doc_text"])
             self.assertIn("#长篇小说", record["doc_text"])
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cluster_timeseries").fetchone()[0], 18)
+            self.assertEqual(tuple(conn.execute("SELECT COUNT(*), MAX(bucket_ts) FROM cluster_timeseries").fetchone()),
+                             (16, now - HOUR))
             saved = conn.execute("SELECT * FROM discovered_clusters WHERE cluster_id=?",
                                  (novel["cluster_id"],)).fetchone()
             self.assertEqual(json.loads(saved["metrics_json"]), novel["metrics"])
@@ -255,7 +256,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(first["macro_groups"][0]["macro_group"], second["macro_groups"][0]["macro_group"])
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM discovered_clusters").fetchone()[0], 2)
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cluster_timeseries").fetchone()[0], 18)
+            self.assertEqual(tuple(conn.execute("SELECT COUNT(*), MAX(bucket_ts) FROM cluster_timeseries").fetchone()),
+                             (16, now - HOUR))
             saved = conn.execute("SELECT metrics_json FROM discovered_clusters WHERE cluster_id=?",
                                  (novel["cluster_id"],)).fetchone()[0]
             self.assertEqual(json.loads(saved)["window_end"], now + HOUR)

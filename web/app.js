@@ -571,7 +571,8 @@ function chart(container, series, options = {}) {
     tooltip.hidden = true;
     tooltip.setAttribute("role", "tooltip");
     container.replaceChildren(graphic, tooltip);
-    let index = selectedTs == null ? 0 : Math.max(0, timestamps.indexOf(selectedTs));
+    const selected = timestamps.indexOf(selectedTs);
+    let index = Math.max(0, selected);
     function show(ts, withTooltip) {
         cursor.setAttribute("x1", x(ts));
         cursor.setAttribute("x2", x(ts));
@@ -581,12 +582,13 @@ function chart(container, series, options = {}) {
         dots.replaceChildren();
         for (const [key, values] of lookup) {
             const value = values.get(ts);
+            if (value == null) continue;
             const name = el("span", key);
             name.prepend(swatch(key));
             const line = el("div");
             line.append(name, el("strong", rank && value ? `第 ${value} 名` : fmt(value)));
             tooltip.append(line);
-            if (value != null) dots.append(svgElement("circle", {cx: x(ts), cy: y(value), r: 4.5, fill: colors[key] || "#5b8def", stroke: "#0c0f14", "stroke-width": 1.6}));
+            dots.append(svgElement("circle", {cx: x(ts), cy: y(value), r: 4.5, fill: colors[key] || "#5b8def", stroke: "#0c0f14", "stroke-width": 1.6}));
         }
         tooltip.hidden = !withTooltip;
         tooltip.style.left = `${Math.max(0, Math.min(x(ts) + 12, w - tooltip.offsetWidth))}px`;
@@ -594,7 +596,7 @@ function chart(container, series, options = {}) {
     }
     function reset() {
         tooltip.hidden = true;
-        if (selectedTs != null) show(selectedTs, false);
+        if (selected !== -1) show(timestamps[selected], false);
         else {
             cursor.setAttribute("visibility", "hidden");
             dots.replaceChildren();

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from itertools import chain, groupby
 from urllib.parse import quote
 
-from boards import is_ai
+from .board_stats import board_report, matches
 
 from . import METRICS, engagement
 from .creator_metrics import TopicDynamics, creator_metrics_line
@@ -28,10 +28,6 @@ STORED = ("tracked_works", "new_works", "active_authors", "top_author_share",
 BASELINES = {"B站": (150, .025, 100_000), "微博": (100, .005, 1_000_000),
              "抖音": (400, .005, 1_000_000), "小红书": (20, .005, 100_000)}
 INDEX_HALF_SCORE = 1.5
-
-
-def matches(text, topic):
-    return is_ai(text, topic["keywords"]) and not is_ai(text, topic["exclude"])
 
 
 def bucket_at(ts, width):
@@ -77,16 +73,18 @@ def bucket_deltas(points, width, lower=0, upper=2**63-1, max_gap=MAX_GAP, *, inc
     return growth
 
 
+def board_signal(rank, heat, scale):
+    return (0.8 / math.sqrt(rank) if rank else 0) + (heat / (heat + scale) if heat else 0)
+
+
 def normalized_index(platform, row, width=HOUR):
     scale, views_weight, heat_scale = BASELINES[platform]
     hourly_activity = (row["delta_engagement"] + views_weight * row["delta_views"]) / (width / HOUR)
     score = math.log1p(hourly_activity / scale)
-    rank = row["board_best_rank"]
-    if rank:
-        score += 0.8 / math.sqrt(rank)
-    heat = row["board_max_heat"]
-    if heat:
-        score += heat / (heat + heat_scale)
+    if "board_signal" in row.keys():
+        score += row["board_signal"]
+    else:
+        score += board_signal(row["board_best_rank"], row["board_max_heat"], heat_scale)
     return 100 * score / (score + INDEX_HALF_SCORE)
 
 
@@ -169,6 +167,9 @@ def calculate_buckets(conn, topic, granularity, lower=0, upper=2**63-1, platform
             if matches(board["title"], topic):
                 key = platform, bucket_at(board["ts"], width)
                 row = buckets.setdefault(key, empty_bucket(*key))
+                # Only one observed title at one timestamp can contribute the rank/heat bonus.
+                signal = board_signal(board["rank"], board["heat"], BASELINES[platform][2])
+                row["board_signal"] = max(row.get("board_signal", 0), signal)
                 row["board_best_rank"] = min(row["board_best_rank"] or board["rank"], board["rank"])
                 if board["heat"] is not None:
                     row["board_max_heat"] = max(row["board_max_heat"] or 0, board["heat"])
@@ -283,6 +284,23 @@ def curves(conn, topic, period, granularity, metric, platforms, now=None):
     now = now_ts() if now is None else now
     width = WIDTHS[granularity]
     lower = range_start(period, width, now)
+    if metric == "board_rank":
+        start = max(0, now - RANGES[period]) if RANGES[period] else 0
+        report = board_report(conn, topic, start, now, platforms=platforms, limit=0, width=width)
+        series = {name: [] for name in platforms}
+        peaks = []
+        for board in report["boards"]:
+            name = board["platform"]
+            points = [{"ts": p["ts"], "value": p["value"]} for p in board["points"] if p["value"] is not None]
+            # Legacy clients only receive an unambiguous platform series.
+            if sum(b["platform"] == name and b["matched_count"] > 0 for b in report["boards"]) == 1 and points:
+                series[name] = points
+            for point in board["points"]:
+                if point["value"] is not None and point["value"] == board["best_rank"]:
+                    peaks.append(dict(point, platform=name, board=board["board"]))
+        return {"range": period, "granularity": granularity, "bucket_seconds": width, "metric": metric,
+                "series": series, "peaks": peaks, "board_series": report["boards"],
+                "method": "按 board_series 分榜读取。多榜命中时平台汇总曲线留空。每点为该时段命中词条的最佳名次。"}
     current = bucket_at(now, width)
     elapsed = now - current
     if granularity != "raw":
@@ -295,7 +313,7 @@ def curves(conn, topic, period, granularity, metric, platforms, now=None):
     else:
         rows = calculate_buckets(conn, topic, granularity, lower, now + 1, platforms, observed_through=now)
     series = {platform: [] for platform in platforms}
-    field = "board_best_rank" if metric == "board_rank" else metric
+    field = metric
     delta_metric = field.startswith("delta_")
     bit = COVERAGE.get(field)
     for row in rows:
@@ -315,14 +333,7 @@ def curves(conn, topic, period, granularity, metric, platforms, now=None):
                 else:
                     value = normalized_index(platform, row, max(minimum, elapsed))
         series[platform].append({"ts": ts, "value": value})
-    peak_series = series if metric != "board_rank" else {
-        p: [{"ts": point["ts"], "value": 1/point["value"] if point["value"] else None} for point in points]
-        for p, points in series.items()
-    }
-    peaks = detect_peaks(peak_series)
-    if metric == "board_rank":
-        for peak in peaks:
-            peak["value"] = round(1/peak["value"])
+    peaks = detect_peaks(series)
     return {"range": period, "granularity": granularity, "bucket_seconds": width, "metric": metric,
             "series": series, "peaks": peaks}
 
@@ -372,40 +383,43 @@ def lifecycle_fields(metrics):
         "lifecycle_stage", "lifecycle_label", "lifecycle_reason")}}
 
 
-def topic_summary(conn, topic, now):
-    lower = bucket_at(now-DAY, HOUR)
-    series = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=? AND granularity='hour' AND bucket_ts>=?
-                          ORDER BY bucket_ts""",
-                          (topic["id"], lower-6*DAY)).fetchall()
+def topic_summary(conn, topic, now, *, include_metrics=True):
+    end = bucket_at(now, HOUR)
+    lower = end - DAY
+    series = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=? AND granularity='hour'
+                          AND bucket_ts>=? AND bucket_ts<? ORDER BY bucket_ts""",
+                          (topic["id"], lower-6*DAY, end)).fetchall()
     delta = sum(row["delta_engagement"] for row in series if row["bucket_ts"] >= lower)
     prior = sum(row["delta_engagement"] for row in series if lower-DAY <= row["bucket_ts"] < lower)
     index = Counter()
     trend = Counter()
-    ranks = []
+    report = board_report(conn, topic, max(0, now-DAY), now)
+    hits = [b for b in report["boards"] if b["matched_count"]]
     for row in series:
         trend[bucket_at(row["bucket_ts"], DAY)] += row["delta_engagement"]
         if row["bucket_ts"] >= lower:
             index[row["platform"]] += row["normalized_index"] or 0
-            if row["board_best_rank"]:
-                ranks.append(row["board_best_rank"])
     plats = ",".join("?" for _ in topic["platforms"])
     where = f"tw.topic_id=? AND tw.platform IN ({plats})"
     args = (topic["id"], *topic["platforms"])
     tracked = conn.execute(f"SELECT COUNT(*) FROM topic_works tw WHERE {where}", args).fetchone()[0]
     authors = conn.execute(f"""SELECT COUNT(*) FROM (SELECT DISTINCT w.platform,w.author FROM topic_works tw
         JOIN tracked_works w USING(platform,work_id) WHERE {where} AND w.author<>'' AND EXISTS(
-            SELECT 1 FROM work_metrics m WHERE (m.platform,m.work_id)=(w.platform,w.work_id) AND m.ts>=?))""",
-        (*args, lower)).fetchone()[0]
-    return {"tracked_works": tracked, "delta_engagement": round(delta, 2),
-            "trend_percent": round((delta/prior-1)*100, 1) if prior else None,
-            "leading_platform": index.most_common(1)[0][0] if sum(index.values()) else None,
-            "board_best_rank": min(ranks, default=None), "active_authors": authors,
-            "trend": [{"ts": ts, "value": round(trend[ts], 2)}
-                      for ts in range(bucket_at(now, DAY)-6*DAY, bucket_at(now, DAY)+DAY, DAY)],
-            **lifecycle_fields(topic_metrics(conn, topic, now))}
+            SELECT 1 FROM work_metrics m WHERE (m.platform,m.work_id)=(w.platform,w.work_id) AND m.ts>=? AND m.ts<?))""",
+        (*args, lower, end)).fetchone()[0]
+    summary = {"tracked_works": tracked, "delta_engagement": round(delta, 2), "window_end": end,
+               "trend_percent": round((delta/prior-1)*100, 1) if prior else None,
+               "leading_platform": index.most_common(1)[0][0] if sum(index.values()) else None,
+               "board_best_rank": hits[0]["best_rank"] if len(hits) == 1 else None,
+               "board_report": report, "active_authors": authors,
+               "trend": [{"ts": ts, "value": round(trend[ts], 2)}
+                         for ts in range(bucket_at(now, DAY)-6*DAY, bucket_at(now, DAY)+DAY, DAY)]}
+    if include_metrics:
+        summary.update(lifecycle_fields(topic_metrics(conn, topic, now)))
+    return summary
 
 
-PHASE_LABELS = {"rising": "上升", "peaking": "高峰", "plateau": "平稳", "cooling": "降温", "quiet": "冷清"}
+PHASE_LABELS = {"insufficient": "观测不足", "rising": "上升", "peaking": "高峰", "plateau": "平稳", "cooling": "降温", "quiet": "冷清"}
 AGENT_DELTAS = ("engagement", "comments", "views", "likes")
 AGENT_DRILL_DOWN = (
     ("radar_agent_summary", "先辨别「群体共振」和「单作驱动」。单条爆款的增量即使领先，也只能证明该作品走红。"),
@@ -450,9 +464,10 @@ def decision_brief_markdown(brief):
         platforms = " / ".join(f"{name} {item['works']}" for name, item in row["platform_breakdown"].items())
         concentration = (f" · Top1 占 {row['top1_work_share']:.1%}，主要增量集中在单作"
                          if (row["top1_work_share"] or 0) >= .70 and row["drive_type"] == "group_resonance" else "")
+        spike = f"{row['spike_ratio']:g}×" if row["spike_ratio"] is not None else "基线不足"
         return (f"「{markdown_text(row['display_title'])}」 · cluster_id `{row['cluster_id']}`"
                 f" · {row['drive_label']} · 共振热度 {row['resonance_heat_score']:g}"
-                f" · {platforms} · {row['unique_authors']} 位作者 · 爆发增速 {row['spike_ratio']:g}×"
+                f" · {platforms} · {row['unique_authors']} 位作者 · 爆发增速 {spike}"
                 f" · {row['lifecycle_label']}{concentration}")
 
     rankings = brief["layer_2_rankings"]
@@ -484,7 +499,7 @@ def trend_phase(values, latest_bucket, width):
     if latest_bucket - timestamps[-1] >= 3 * width or last < peak * .65:
         return "cooling"
     if len(recent) == 1:
-        return "peaking"
+        return "insufficient"
     if max(recent) - min(recent) <= max(1, peak * .12):
         return "plateau"
     if last < recent[-2] * .8:
@@ -500,7 +515,10 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
     granularity = "day" if period in ("30d", "all") else "hour"
     width = WIDTHS[granularity]
     lower, last = range_start(period, width, now), bucket_at(now, width)
+    if period == "24h":
+        last -= HOUR  # Match the dashboard’s 24 completed hourly buckets.
     platforms = topic["platforms"]
+    report = board_report(conn, topic, max(0, now-RANGES[period]) if RANGES[period] else 0, now)
     rows_by_platform = {platform: [] for platform in platforms}
     for row in conn.execute("""SELECT * FROM topic_timeseries
         WHERE topic_id=? AND granularity=? AND bucket_ts BETWEEN ? AND ? ORDER BY bucket_ts""",
@@ -510,18 +528,18 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
     tracked = Counter()
     authors = defaultdict(Counter)
     top = []
-    for work, totals, growth in work_buckets(conn, topic, platforms, width, lower, last + width):
+    for work, totals, growth in work_buckets(conn, topic, platforms, width, lower, last + width, observed_through=now):
         platform = work["platform"]
         tracked[platform] += 1
         if (totals or growth) and work["author"]:
             authors[platform][work["author"]] += 1
         if limit and growth:
             changes = {f"delta_{key}": round(sum(values.get(key, 0) for values in growth.values()), 2)
-                       for key in AGENT_DELTAS}
-            if any(changes.values()):
+                       if any(key in values for values in growth.values()) else None for key in AGENT_DELTAS}
+            if changes["delta_engagement"] or changes["delta_views"]:
                 top.append({key: work[key] for key in ("platform", "work_id", "title", "author")}
                            | changes | {"url": safe_url(work["url"])})
-    top.sort(key=lambda work: (work["delta_engagement"], work["delta_views"], work["work_id"]), reverse=True)
+    top.sort(key=lambda work: (work["delta_engagement"] or 0, work["delta_views"] or 0, work["work_id"]), reverse=True)
 
     comparison, series, index_sums, combined = {}, {}, {}, {}
     for platform, rows in rows_by_platform.items():
@@ -533,17 +551,18 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
                 combined[ts] = max(combined.get(ts, 0), value)
         measured = [point["value"] for point in series[platform] if point["value"] is not None]
         index_sums[platform] = sum(measured)
+        hits = [b for b in report["boards"] if b["platform"] == platform and b["matched_count"]]
         comparison[platform] = {
+            "observed_buckets": len(measured), "index_sum": round(index_sums[platform], 3),
+            "matched_boards": len(hits), "first_place_count": sum(b["first_place_count"] for b in hits),
             **{f"delta_{key}": round(sum(row[f"delta_{key}"] for row in rows), 2)
                if any(row["coverage"] & COVERAGE[f"delta_{key}"] for row in rows) else None
                for key in AGENT_DELTAS},
             "normalized_index": round(index_sums[platform] / len(measured), 3) if measured else None,
             "tracked_works": tracked[platform], "active_authors": len(counts),
             "top_author_share": round(max(counts.values()) / counts.total(), 4) if counts else None,
-            "board_best_rank": min((row["board_best_rank"] for row in rows if row["board_best_rank"] is not None),
-                                   default=None),
-            "board_max_heat": max((row["board_max_heat"] for row in rows if row["board_max_heat"] is not None),
-                                  default=None),
+            "board_best_rank": hits[0]["best_rank"] if len(hits) == 1 else None,
+            "board_max_heat": hits[0]["max_heat"] if len(hits) == 1 else None,
         }
     peak = max(((point["value"], point["ts"], platform) for platform, points in series.items()
                 for point in points if (point["value"] or 0) > 0), default=(None, None, None))
@@ -556,6 +575,9 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
         del clusters["rankings"]
         semantic = lifecycle_fields(clusters["metrics"]) | {"semantic_clusters": clusters, "decision_brief": brief}
     return {"topic_id": topic["id"], "name": topic["name"], "status": topic["status"],
+            "bucket_start": lower, "bucket_end": min(now, last + width), "current_bucket_partial": last < now < last + width,
+            "board_report": report, "index_method": "领先平台按有观测时间桶的指数之和，受采样覆盖影响。24h 取最近 24 个完整小时，其他窗口首桶向下对齐，末桶可能未结束。"
+                "指数为相对强度，不能视作平台流量。榜单数据只按同平台同榜比较，各榜明细见 board_report。",
             "trend_phase": trend_phase(combined, last, width),
             "leading_platform": max(index_sums, key=index_sums.get) if any(index_sums.values()) else None,
             "peak_index": peak[0], "peak_timestamp": peak[1], "peak_platform": peak[2],
@@ -570,12 +592,17 @@ def markdown_text(value):
 
 def agent_digest(period, topics, warnings):
     labels = {"24h": "近 24 小时", "7d": "近 7 天", "30d": "近 30 天", "all": "全部历史"}
-    lines = [f"# AI 热点雷达 · {labels[period]}"]
+    lines = [f"# 热点雷达 · {labels[period]}"]
     if not topics:
         lines.append("\n当前没有追踪话题。")
     for topic in topics:
         lines.append(f"\n## {markdown_text(topic['name'])}")
         lines.append(f"- 阶段：{PHASE_LABELS[topic['trend_phase']]} · 领先平台：{topic['leading_platform'] or '暂无'}")
+        for board in topic.get("board_report", {}).get("boards", []):
+            if board["matched_count"]:
+                lines.append(f"- {board['platform']} · {markdown_text(board['board'])} · 命中 {board['matched_count']} 条"
+                             f" · 最佳第 {board['best_rank']} 名（{board['best_count']} 条达到）"
+                             f" · 末次快照命中 {board['latest_count']} 条" + (" · 已过期" if board["stale"] else ""))
         if topic["peak_timestamp"] is not None:
             stamp = datetime.fromtimestamp(topic["peak_timestamp"], timezone.utc).strftime("%m-%d %H:%M UTC")
             lines.append(f"- 波峰：{stamp} · {topic['peak_platform']} · 指数 {topic['peak_index']:g}")

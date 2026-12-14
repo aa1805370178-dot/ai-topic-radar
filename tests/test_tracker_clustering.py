@@ -218,6 +218,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual((first["embeddings_computed"], first["embeddings_cached"]), (10, 0))
         novel = next(row for row in first["clusters"] if "写作" in row["display_title"])
         self.assertEqual(novel["display_title"], "Gemini 小说写作 实战2")
+        self.assertEqual(novel["representative_work"],
+                         {"platform": "B站", "work_id": "BV1AA4110002", "title": "#小说# Gemini 小说写作 实战2"})
         self.assertIn("#小说", novel["keywords"])
         self.assertEqual(len(novel["keywords"]), 4)
         self.assertEqual(novel["work_count"], 5)

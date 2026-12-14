@@ -1,6 +1,6 @@
 {
   "name": "ai-topic-radar-local",
-  "interface": {"displayName": "AI Topic Radar"},
+  "interface": {"displayName": "Topic Radar"},
   "plugins": [
     {
       "name": "ai-topic-radar",

@@ -98,7 +98,7 @@ public class RadarActivity extends Activity implements SharedPreferences.OnShare
         page.setFocusableInTouchMode(true);
         scroll.addView(page);
         setContentView(scroll);
-        label("AI 热点雷达", 30).setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        label("热点雷达", 30).setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         label("发现热点", 20).setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         keywords = field("关注词可选，最多 3 个，用逗号分隔", InputType.TYPE_CLASS_TEXT,
                 prefs.getString("keywords", "").replace("\n", "，"));

@@ -4,16 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>AI 热点雷达 · 多平台长期流量分析</title>
+  <title>热点雷达 · 多平台长期流量分析</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/assets/styles.css">
-  <script type="module" src="/assets/app.js"></script>
+  <link rel="stylesheet" href="/assets/styles.css?v=6">
+  <script type="module" src="/assets/app.js?v=6"></script>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="AI 热点雷达主页">
+    <a class="brand" href="/" aria-label="热点雷达主页">
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span class="brand-name">AI 热点雷达</span>
+      <span class="brand-name">热点雷达</span>
     </a>
     <div class="scheduler" role="status">
       <i id="scheduler-dot" class="dot"></i>
@@ -28,6 +28,7 @@
 
   <div class="workspace">
     <aside class="sidebar" aria-label="追踪话题">
+      <button id="sections-open" class="button" type="button" aria-pressed="false">分区热榜</button>
       <div class="sidebar-head">
         <h2>追踪话题</h2>
         <button id="topic-new" class="button small" type="button">＋ 新建</button>
@@ -36,6 +37,69 @@
     </aside>
 
     <main>
+      <section id="section-view" hidden>
+        <div class="topic-heading">
+          <div><h1>分区热榜</h1><p>统计已采集的榜单样本，不受追踪关键词限制。</p></div>
+          <div class="actions">
+            <button id="sections-back" type="button" class="button subtle">返回话题</button>
+            <button id="sections-refresh" type="button" class="button primary">刷新榜单</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <div id="section-tabs" class="segmented" role="group" aria-label="分区榜平台"></div>
+          <span id="section-status" role="status"></span>
+        </div>
+        <div id="section-sources"></div>
+        <div class="panel-head board-mode">
+          <div class="segmented" id="board-mode" role="group" aria-label="榜单分析方式">
+            <button aria-pressed="true" data-view="categories">分区占比</button>
+            <button aria-pressed="false" data-view="semantic">整榜语义聚类</button>
+            <button aria-pressed="false" data-view="samples">各榜明细</button>
+          </div>
+          <span id="board-mode-note" class="muted">平台标签优先，缺失时按标题推断</span>
+        </div>
+        <section id="sample-view" class="rank-panel" hidden>
+          <div class="panel-head">
+            <h2>近 24 小时上榜记录</h2>
+            <select id="sample-source" aria-label="选择平台和榜单"></select>
+          </div>
+          <p class="section-note" role="status" id="sample-status"></p>
+          <div id="sample-list"></div>
+          <button id="sample-more" type="button" class="button small" hidden>加载更多</button>
+          <p class="section-note">按末次快照名次排序。此前出现的条目另列，末次未见可能是采样缺失。微博 60s 镜像显示读取时间。</p>
+        </section>
+        <section id="semantic-view" class="rank-panel" hidden>
+          <div class="panel-head">
+            <h2>相似热点</h2>
+            <button id="group-boards" class="button primary">运行整榜聚类</button>
+          </div>
+          <p id="semantic-status" role="status" class="section-note"></p>
+          <div id="semantic-groups"></div>
+          <p class="section-note">整榜聚类包括 B 站分区榜，分区配额会影响样本占比。先全局聚类，再按平台筛选。至少两条相似内容成组，独立条目计入分母。标题相似只能作为线索，请核对原文。</p>
+        </section>
+        <div id="category-view" class="section-columns">
+          <section class="rank-panel">
+            <h2>分区热度占比</h2>
+            <div id="section-list"></div>
+          </section>
+          <section class="rank-panel section-right">
+            <div class="panel-head">
+              <h2 id="section-trend">热度曲线</h2>
+              <div id="section-range" class="segmented" role="group" aria-label="分区时间范围">
+                <button data-range="24h" aria-pressed="true">24 小时</button>
+                <button data-range="7d" aria-pressed="false">7 天</button>
+                <button data-range="30d" aria-pressed="false">30 天</button>
+              </div>
+            </div>
+            <div id="section-legend" class="chart-legend"></div>
+            <div id="section-chart" class="chart-shell"></div>
+            <p id="section-hint" class="section-note"></p>
+            <h2 id="section-name">上榜内容</h2>
+            <div id="section-items"></div>
+          </section>
+        </div>
+        <p class="section-note">分区占比取近 3 小时最新综合类榜单，排除固定配额的分区榜。名次越靠前权重越高。总榜各平台等权，未分类计入总量并单列。占比由雷达计算，不能代表全站流量。</p>
+      </section>
       <section id="empty-topic" class="empty-state" hidden>
         <h1>开始追踪第一个话题</h1>
         <p>添加关键词与追踪平台，持续记录 24 小时、7 天至 30 天的多平台流量曲线。</p>
@@ -55,6 +119,14 @@
         </section>
 
         <section id="kpis" class="kpis" aria-label="话题核心指标"></section>
+        <section class="topic-boards" aria-labelledby="topic-boards-heading">
+          <div class="panel-head">
+            <h2 id="topic-boards-heading">关键词上榜记录</h2>
+            <span class="muted">近 24 小时 · 各榜单独计名次</span>
+          </div>
+          <div id="topic-boards"></div>
+          <p id="board-coverage" class="section-note"></p>
+        </section>
 
         <section class="section-block diagnostic-panel" aria-labelledby="diagnostic-heading">
           <div class="panel-head">
@@ -85,7 +157,7 @@
                 <option value="delta_comments">评论增量</option>
                 <option value="delta_views">播放增量</option>
                 <option value="delta_likes">点赞增量</option>
-                <option value="board_rank">热榜排名</option>
+                <option value="board_rank">分榜最佳名次</option>
               </select>
               <label class="sr-only" for="granularity">粒度</label>
               <select id="granularity">
@@ -98,6 +170,8 @@
           </div>
 
           <div id="platform-toggles" class="chart-legend" aria-label="曲线平台筛选"></div>
+          <select id="board-source" aria-label="选择榜单" hidden></select>
+          <div id="board-point" class="section-note" hidden></div>
           <div id="traffic-chart" class="chart-shell"></div>
           <div id="peaks" class="peaks" hidden></div>
         </section>
@@ -120,7 +194,7 @@
                 <select id="cluster-sort">
                   <option value="resonance">综合共振热度</option>
                   <option value="total">24h 总互动增量</option>
-                  <option value="discussion">讨论作者数</option>
+                  <option value="discussion">互动增长作者数</option>
                   <option value="spike">爆发增速</option>
                 </select>
               </label>
@@ -304,6 +378,26 @@
       </div>
       <p id="maintenance-status" class="muted" role="status" hidden></p>
       <div id="run-items" class="run-items"></div>
+    </div>
+  </dialog>
+
+  <dialog id="cluster-chart-dialog" class="wide-dialog" aria-labelledby="cluster-chart-title">
+    <div class="dialog-body">
+      <div class="panel-head">
+        <h2 id="cluster-chart-title"></h2>
+        <button type="button" class="icon-button" data-close aria-label="关闭">×</button>
+      </div>
+      <div class="toolbar work-toolbar">
+        <label for="cluster-chart-metric">指标</label>
+        <select id="cluster-chart-metric">
+          <option value="value">标准化热度</option>
+          <option value="delta_engagement">新增互动</option>
+          <option value="delta_views">新增播放</option>
+          <option value="delta_comments">新增评论</option>
+        </select>
+        <span id="cluster-chart-scope" class="muted"></span>
+      </div>
+      <div id="cluster-chart" class="chart-shell"></div>
     </div>
   </dialog>
 

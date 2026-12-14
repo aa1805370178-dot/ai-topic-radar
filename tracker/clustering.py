@@ -6,6 +6,7 @@ import os
 import re
 import uuid
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from functools import lru_cache
 from importlib.util import find_spec
 from math import expm1, fsum, log1p
@@ -50,6 +51,21 @@ def qwen_gpu_available() -> bool:
         return torch.cuda.is_available()
     except (ImportError, OSError, RuntimeError, ValueError):
         return False
+
+
+def prefer_qwen():
+    return os.environ.get("RADAR_DEVICE", "auto").lower() != "cpu" and qwen_gpu_available()
+
+
+def qwen_batch_size(torch):
+    override = os.environ.get("RADAR_GPU_BATCH_SIZE", "")
+    if override.isdecimal() and 1 <= int(override) <= 64:
+        return int(override)
+    try:
+        free, _ = torch.cuda.mem_get_info()
+        return 8 if free >= 6 * 2**30 else 4 if free >= 4 * 2**30 else 2
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return 2
 
 
 def clean_display_title(title):
@@ -157,12 +173,15 @@ def traffic_rollup(histories, keys, now):
     current = bucket_at(now, HOUR)
     last_measured = -1
     growth = Counter()
+    measured = set()
     for key in keys:
         work, totals, deltas = histories[key]
         platform = work["platform"]
         last_measured = max(last_measured, max(deltas, default=-1))
         for ts in totals.keys() | deltas.keys():
             changes = deltas.get(ts, {})
+            if "engagement" in changes:
+                measured.add(ts)
             row = buckets[ts].setdefault(platform, empty_bucket(platform, ts))
             for metric in ("engagement", "views", "comments"):
                 row[f"delta_{metric}"] += changes.get(metric, 0)
@@ -182,9 +201,10 @@ def traffic_rollup(histories, keys, now):
     # Use complete hourly buckets so a partially observed current hour cannot suppress a spike.
     recent = sum(growth[ts] for ts in range(current - 2 * HOUR, current, HOUR)) / 2
     baseline = sum(growth[ts] for ts in range(current - 8 * HOUR, current - 2 * HOUR, HOUR)) / 6
-    ratio = recent / baseline if baseline > 0 else (recent if recent > 0 else 1.0)
+    full = all(ts in measured for ts in range(current - 8 * HOUR, current, HOUR))
+    ratio = round(recent / baseline, 3) if baseline > 0 and full else None
     leading = max(platform_scores, key=platform_scores.get) if any(platform_scores.values()) else ""
-    return series, round(ratio, 3), leading
+    return series, ratio, leading
 
 
 class ZeroCostTopicEngine:
@@ -216,8 +236,16 @@ class ZeroCostTopicEngine:
                     model = SentenceTransformer(GPU_MODEL, device="cuda",
                                                 model_kwargs={"torch_dtype": torch.float16}, trust_remote_code=False)
                 model.max_seq_length = 512
-                return model.encode(texts, prompt=QWEN_PREFIX, batch_size=8, normalize_embeddings=True,
-                                    show_progress_bar=False, convert_to_numpy=True)
+                batch = qwen_batch_size(torch)
+                while True:
+                    try:
+                        return model.encode(texts, prompt=QWEN_PREFIX, batch_size=batch, normalize_embeddings=True,
+                                            show_progress_bar=False, convert_to_numpy=True)
+                    except RuntimeError as exc:
+                        if batch <= 1 or "out of memory" not in str(exc).lower():
+                            raise
+                    batch //= 2
+                    torch.cuda.empty_cache()
             finally:
                 del model
                 torch.cuda.empty_cache()
@@ -365,6 +393,11 @@ class ZeroCostTopicEngine:
         topic = self.db.topic(topic_id)
         if topic is None:
             raise LookupError("话题不存在")
+        with self.lease() as token:
+            return self._run(topic, token, prefer_gpu_qwen, window_hours, now_ts() if now is None else now)
+
+    @contextmanager
+    def lease(self):
         token = uuid.uuid4().hex
         with self.db.connect(write=True) as conn:
             start = now_ts()
@@ -373,7 +406,7 @@ class ZeroCostTopicEngine:
                 WHERE tracker_clustering.expires_at<=?""", (token, start + HOUR, start)).rowcount:
                 raise ClusteringBusy("正在运行语义聚类，请稍后重试")
         try:
-            return self._run(topic, token, prefer_gpu_qwen, window_hours, start if now is None else now)
+            yield token
         finally:
             with self.db.connect(write=True) as conn:
                 conn.execute("DELETE FROM tracker_clustering WHERE id=1 AND token=?", (token,))
@@ -397,7 +430,7 @@ class ZeroCostTopicEngine:
         model_name, engine = "", ""
         if len(recent) >= self.min_cluster_size:
             if prefer_gpu is None:
-                prefer_gpu = qwen_gpu_available()
+                prefer_gpu = prefer_qwen()
             models = (GPU_MODEL, CPU_MODEL, LEXICAL_MODEL) if prefer_gpu else (CPU_MODEL, LEXICAL_MODEL)
             for model_name in models:
                 try:
@@ -438,7 +471,7 @@ class ZeroCostTopicEngine:
             stats, (_, _, group["series"]) = cluster_activity(histories, dict.fromkeys(group["keys"], 0),
                                                                range_start("24h", HOUR, now), now, dynamics,
                                                                group["metrics"])
-            group.update(spike_ratio=stats["spike_ratio"], leading_platform=stats["leading_platform"])
+            group.update(spike_ratio=stats["spike_ratio"] if stats["spike_ratio"] is not None else 1.0, leading_platform=stats["leading_platform"])
             stats["platform_breakdown_json"] = json.dumps(stats["platform_breakdown"], ensure_ascii=False)
             group["resonance"] = tuple(stats[key] for key in CLUSTER_RESONANCE_COLUMNS)
         with self.db.connect(write=True) as conn:
@@ -560,7 +593,8 @@ def drive_stats(works, authors, growing_authors, breakdown, spike, lifecycle_sta
     if total > 0:
         if top1 >= .70 or growing == 1:
             kind = "single_hit"
-        elif (top1 < .60 and growing >= 3) or (top1 < .70 and growing >= 5 and growing_platforms >= 2):
+        elif growing_authors >= 2 and ((top1 < .60 and growing >= 3) or
+                                       (top1 < .70 and growing >= 5 and growing_platforms >= 2)):
             kind = "group_resonance"
         else:
             kind = "mixed"
@@ -568,7 +602,7 @@ def drive_stats(works, authors, growing_authors, breakdown, spike, lifecycle_sta
     heat, verdict = 0.0, label
     if total > 0:
         # Logarithmic inputs with smooth saturation. Crowd growth carries four times the weight of raw growth.
-        momentum = max(log1p(max(0.0, spike - 1.2)), log1p(1.0) if lifecycle_stage == "exploding" else 0.0)
+        momentum = max(log1p(max(0.0, (spike or 0) - 1.2)), log1p(1.0) if lifecycle_stage == "exploding" else 0.0)
         strength = (.105 * log1p(crowd) + .026 * log1p(total) + .045 * log1p(authors)
                     + .04 * log1p(growing) + .70 * spread + .08 * momentum)
         heat = -100 * expm1(-strength)
@@ -581,7 +615,7 @@ def drive_stats(works, authors, growing_authors, breakdown, spike, lifecycle_sta
             verdict = f"头部带动（Top1 占 {top1:.1%}） · {growing} 件作品增长"
     return {"total_delta_engagement": total, "delta_engagement": total, "drive_type": kind, "drive_label": label,
             "top1_work_share": top1, "top3_work_share": top3, "active_growing_works": growing,
-            "active_growing_platforms": growing_platforms,
+            "active_growing_platforms": growing_platforms, "growing_authors": growing_authors,
             "non_top1_delta_engagement": crowd, "distinct_platforms": platforms, "platform_breakdown": breakdown,
             "non_leading_platform_share": spread, "resonance_heat_score": round(heat, 2), "heat_verdict": verdict}
 
@@ -645,18 +679,18 @@ def cluster_works(conn, topic, cluster_id, period="24h", limit=20, offset=0, now
 def rank_clusters(clusters, sort):
     fields = {
         "resonance": ("resonance_heat_score", "delta_engagement", "work_count"),
-        "cross_platform": ("resonance_heat_score", "delta_engagement", "work_count"),
+        "cross_platform": ("active_growing_platforms", "resonance_heat_score", "delta_engagement", "work_count"),
         "total": ("delta_engagement", "work_count"),
         "spike": ("spike_ratio", "delta_engagement", "work_count"),
-        "discussion": ("unique_authors", "work_count", "delta_engagement"),
+        "discussion": ("growing_authors", "active_growing_works", "delta_engagement"),
     }[sort]
-    return sorted(clusters, key=lambda row: (*(-row[key] for key in fields), row["cluster_id"]))
+    return sorted(clusters, key=lambda row: (*(-row[key] if row[key] is not None else float("inf") for key in fields), row["cluster_id"]))
 
 
 def ranking_entry(row):
     keys = ("display_title", "cluster_id", "resonance_heat_score", "drive_label", "drive_type", "work_count",
-            "unique_authors", "delta_engagement", "delta_views", "spike_ratio", "lifecycle_label", "top1_work_share",
-            "platform_breakdown", "heat_verdict")
+            "unique_authors", "growing_authors", "delta_engagement", "delta_views", "spike_ratio", "lifecycle_label", "top1_work_share",
+            "platform_breakdown", "heat_verdict", "active_growing_platforms")
     return {key: row[key] for key in keys} | {"title": row["display_title"]}
 
 
@@ -671,6 +705,8 @@ def cluster_view(conn, topic, period="24h", limit=20, now=None, *, platform="", 
     boards = {name: [] for name in platforms}
     result = {"topic_id": topic_id, "range": period, "platform": platform, "sort": sort, "drive_type": drive_type,
               "engine": None, "model_name": None, "gpu_available": qwen_gpu_available(),
+              "prefer_gpu": prefer_qwen(), "ranking_scope": "overall" if not platform or sort == "cross_platform" else "platform_stats",
+              "membership_basis": "最近一次聚类的成员，按所选范围重算增量。生命周期使用最近完整小时窗口。",
               "noise_count": 0, "total_works": 0, "noise_ratio": 0.0, **lifecycle_fields(dynamics.metrics())}
     members = defaultdict(dict)
     rows = []
@@ -730,7 +766,7 @@ def cluster_view(conn, topic, period="24h", limit=20, now=None, *, platform="", 
     if sort == "cross_platform":
         # Use full-cluster scores when asking how a selected platform overlaps with cross-platform topics.
         selected = [overall[row["cluster_id"]] for row in selected
-                    if overall[row["cluster_id"]]["distinct_platforms"] >= 2
+                    if overall[row["cluster_id"]]["active_growing_platforms"] >= 2 and row["delta_engagement"] > 0
                     and (not drive_type or row["drive_type"] == drive_type)]
     elif drive_type:
         selected = [row for row in selected if row["drive_type"] == drive_type]
@@ -750,6 +786,14 @@ def cluster_view(conn, topic, period="24h", limit=20, now=None, *, platform="", 
                 cluster["platform_stats"] = scoped_by_id[cluster_id]
             if include_series:
                 cluster["series"] = traffic_series(series, lower)
+                similarities = members[cluster_id]
+                if similarities:
+                    # The clustering input is sorted by (platform, work_id), including medoid ties.
+                    key = min(similarities, key=lambda key: (-similarities[key], key))
+                    work = histories[key][0] if key in histories else {}
+                    cluster["representative_work"] = {
+                        "platform": key[0], "work_id": key[1], "title": work.get("title") or row["display_title"],
+                    }
             clusters.append(cluster)
     for macro in macros.values():
         keys = macro.pop("keys")

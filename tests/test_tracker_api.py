@@ -67,7 +67,7 @@ class TrackerAPITests(unittest.TestCase):
     def test_static_overview_and_seed_topic(self):
         page = self.client.get("/")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("AI 热点雷达", page.text)
+        self.assertIn("热点雷达", page.text)
         for asset in ("styles.css", "app.js"):
             self.assertEqual(self.client.get("/assets/"+asset).status_code, 200)
         self.assertIn("javascript", self.client.get("/assets/app.js").headers["content-type"])
@@ -78,6 +78,15 @@ class TrackerAPITests(unittest.TestCase):
         self.assertEqual(len(data["topics"][0]["trend"]), 7)
         self.assertFalse(data["scheduler"]["running"])
         self.assertIn("小红书", data["auth"]["platforms"])
+        self.assertIn("metrics", data["topics"][0])
+
+        with patch("tracker.analytics.topic_metrics", side_effect=AssertionError("unexpected metrics calculation")):
+            lightweight = self.client.get("/api/overview", params={"include_metrics": "false"})
+        self.assertEqual(lightweight.status_code, 200)
+        topic = lightweight.json()["topics"][0]
+        self.assertEqual(topic["name"], "AI 综合热点")
+        self.assertEqual(topic["delta_engagement"], data["topics"][0]["delta_engagement"])
+        self.assertNotIn("metrics", topic)
 
     def test_ping_and_agent_summary_roll_up_window_and_mask_credentials(self):
         self.assertEqual(self.client.get("/ping").json(),
@@ -167,6 +176,43 @@ class TrackerAPITests(unittest.TestCase):
         self.assertEqual(self.client.patch(path, json={"platforms": []}).status_code, 422)
         self.assertEqual(self.client.delete(path).status_code, 204)
         self.assertEqual(self.client.get(path).status_code, 404)
+
+    def test_full_topic_form_rebuilds_curves_only_when_settings_change(self):
+        topic = self.post_topic().json()
+        path = f"/api/topics/{topic['id']}"
+        fields = ("name", "keywords", "exclude", "platforms", "status",
+                  "interval_minutes", "discover_every_n", "notes")
+        form = {field: topic[field] for field in fields}
+
+        with patch("tracker.analytics.aggregate_topic", wraps=aggregate_topic) as rebuild:
+            response = self.client.patch(path, json=form | {"notes": "备注"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["notes"], "备注")
+            rebuild.assert_not_called()
+
+            form["keywords"] = ["AI", "Kimi"]
+            response = self.client.patch(path, json=form)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.client.get(path).json()["keywords"], ["AI", "Kimi"])
+            rebuild.assert_called_once()
+
+            form["keywords"] = ["AI"]
+            self.assertEqual(self.client.patch(path, json=form).status_code, 200)
+            self.assertEqual(self.client.get(path).json()["keywords"], ["AI"])
+            self.assertEqual(rebuild.call_count, 2)
+
+    def test_topic_save_reports_busy_database_and_can_be_retried(self):
+        topic = self.post_topic().json()
+        path = f"/api/topics/{topic['id']}"
+        change = {"keywords": ["AI", "Kimi"]}
+        with self.db.connect(write=True), patch("tracker.db.TOPIC_SAVE_TIMEOUT", 0):
+            for response in (self.client.patch(path, json=change), self.post_topic("新话题")):
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("请稍后重试保存话题", response.json()["detail"])
+
+        self.assertEqual(self.client.get(path).json()["keywords"], ["AI"])
+        self.assertEqual(self.client.patch(path, json=change).status_code, 200)
+        self.assertEqual(self.post_topic("新话题").status_code, 201)
 
     def test_ingest_work_upserts_metadata_metrics_and_provenance(self):
         topic_id = self.post_topic().json()["id"]

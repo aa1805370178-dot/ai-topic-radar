@@ -23,7 +23,7 @@ fi
 if [ "${1:-}" = --status ]; then
     printf '%s\n' "$current" | awk -v marker="$marker" '
         substr($0, length($0)-length(marker)+1) == marker { print; found=1 }
-        END { if (!found) print "AI Topic Radar cron job has not been installed." }'
+        END { if (!found) print "Topic Radar cron job has not been installed." }'
     exit
 fi
 python=$(resolve_radar_python)

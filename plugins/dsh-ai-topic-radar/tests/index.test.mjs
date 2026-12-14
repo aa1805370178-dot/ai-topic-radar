@@ -26,7 +26,7 @@ function json(response, data, status = 200) {
 
 const ping = { ok: true, service: 'ai-topic-radar', version: '2.0.0' }
 
-test('registers eleven Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
+test('registers fifteen Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
   const seen = []
   const masked = { platforms: { 'B站': { configured: true, masked_preview: 'cookie=***' } } }
   const server = createServer(async (request, response) => {
@@ -49,7 +49,7 @@ test('registers eleven Cordis tools with raw schemas and calls the expected HTTP
   t.after(() => new Promise(resolve => server.close(resolve)))
   assert.equal(name, 'dsh-ai-topic-radar')
   assert.deepEqual(inject, ['tools'])
-  assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_agent_summary', 'radar_topic_curves', 'radar_topic_clusters',
+  assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_agent_summary', 'radar_topic_curves', 'radar_topic_boards', 'radar_board_clusters', 'radar_chart_samples', 'radar_section_rankings', 'radar_section_curves', 'radar_topic_clusters',
     'radar_cluster_works', 'radar_work_history', 'radar_manage_topic', 'radar_ingest_metrics', 'radar_run_sample',
     'radar_schedule_status', 'radar_auth_status'])
   for (const definition of definitions.values()) {
@@ -60,6 +60,12 @@ test('registers eleven Cordis tools with raw schemas and calls the expected HTTP
       [{ type: 'text', text: '{"ok":true}' }])
   }
   const call = (tool, args) => definitions.get('radar_' + tool).execute(args)
+  assert.equal((await call('topic_boards', { topic_id: 17, platform: '微博' })).path, '/api/topics/17/boards')
+  assert.equal((await call('board_clusters', {})).path, '/api/sections/clusters')
+  assert.equal((await call('chart_samples', { platform: 'B站', board: '分区榜·游戏' })).path, '/api/sections/samples')
+  assert.deepEqual(await call('section_rankings', { platform: '微博', refresh: false }),
+    { method: 'GET', path: '/api/sections', query: { platform: '微博', limit: '10', examples: '3', refresh: 'false' }, body: null })
+  assert.deepEqual((await call('section_curves', { section: '游戏' })).query, { section: '游戏', platform: '', range: '24h' })
   assert.deepEqual((await call('traffic_summary', {})).query, { range: '24h', top_works: '5' })
   assert.deepEqual((await call('traffic_summary', { topic_id: 17, period: '7d', top_works: 0 })).query,
     { topic_id: '17', range: '7d', top_works: '0' })
@@ -128,7 +134,7 @@ test('preserves all creator metrics and renders the Chinese traffic briefing', a
     lifecycle_stage: 'exploding', lifecycle_label: '爆发期', lifecycle_reason: '作者扩散', window_end: 3600 }
   const topic = { topic_id: 17, lifecycle_label: '爆发期', metrics,
     clusters: [{ cluster_id: 4, lifecycle_label: '爆发期', metrics }] }
-  const markdown = '# AI 热点雷达\n- 爆发期 · 小作者超额倍数 2.1×（互动） · 饱和指数 -0.1'
+  const markdown = '# 热点雷达\n- 爆发期 · 小作者超额倍数 2.1×（互动） · 饱和指数 -0.1'
   const summary = { topics: [{ ...topic, semantic_clusters: topic }], markdown }
   const server = createServer((request, response) => {
     if (request.url === '/ping') return json(response, ping)

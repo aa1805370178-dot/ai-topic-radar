@@ -102,10 +102,18 @@ class Weibo(PlatformAdapter):
         elif channel == "cookie":
             doc = self.http("https://weibo.com/ajax/side/hotSearch", credential=channel)
             rows = doc["data"]["realtime"]
+        elif channel == "public":
+            # Public mirror. Use observation time, never forward a platform cookie.
+            doc = self.http("https://60s.viki.moe/v2/weibo")
+            if doc.get("code") != 200 or not isinstance(doc.get("data"), list):
+                raise Unavailable("公开热搜镜像无效")
+            return [self.board_entry(now, title, rank, heat=row.get("hot_value"), board="热搜榜（60s 镜像）")
+                    for rank, row in enumerate(doc["data"][:50], 1)
+                    if isinstance(row, dict) and (title := clean_text(row.get("title")))]
         else:
             return super().board(now, channel)
         return [self.board_entry(now, title, rank, heat=first(row, "num", "raw_hot"),
-                url="https://s.weibo.com/weibo?"+urlencode({"q": title}))
+                category=row.get("category"), url="https://s.weibo.com/weibo?"+urlencode({"q": title}))
                 for rank, row in enumerate(rows, 1) if (title := row.get("word"))]
 
     def verify_cookie(self):

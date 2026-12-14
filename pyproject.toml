@@ -19,7 +19,7 @@ cluster = [
     "scikit-learn>=1.7,<2",
     "numpy>=1.26,<3",
 ]
-gpu = ["torch>=2.6,<3", "sentence-transformers>=5.1,<6", "turftopic>=0.28,<0.29"]
+gpu = ["torch>=2.6,<3", "sentence-transformers>=5.1,<6", "transformers>=4.51,<6", "turftopic>=0.28,<0.29"]
 
 [project.scripts]
 radar-cli = "radar_cli:main"

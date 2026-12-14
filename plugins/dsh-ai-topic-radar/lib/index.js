@@ -184,6 +184,35 @@ export function apply(ctx, rawConfig = {}) {
 
   const clusterLimit = { type: 'integer', minimum: 1, maximum: 100, default: 20 }
   const clusterPlatform = { ...options(['', ...platforms]), default: '' }
+  register('radar_topic_boards', '按平台、榜名单独核对关键词命中和登顶条目，每榜单独分页。', {
+    topic_id: topicId, period, platform: options(platforms), board: { type: 'string' },
+    limit: clusterLimit, offset: { type: 'integer', minimum: 0, maximum: 2147483647 },
+  }, ['topic_id'], (args, signal) => request(topicPath(args.topic_id) + '/boards', { signal, query: {
+    range: args.period ?? config.defaultRange, platform: args.platform, board: args.board,
+    limit: args.limit ?? 20, offset: args.offset ?? 0,
+  } }))
+  register('radar_board_clusters', '读取已采集榜单样本的全局语义聚类。', {
+    platform: clusterPlatform, limit: clusterLimit,
+  }, [], (args, signal) => request('/api/sections/clusters', { signal, query: {
+    platform: args.platform ?? '', limit: args.limit ?? 20,
+  } }))
+  register('radar_chart_samples', '列出近24小时各榜覆盖，按平台、榜名翻页核对原始名次。', {
+    platform: clusterPlatform, board: { type: 'string', maxLength: 80 }, limit: clusterLimit,
+    offset: { type: 'integer', minimum: 0, maximum: 2147483647 },
+  }, [], (args, signal) => request('/api/sections/samples', { signal, query: {
+    platform: args.platform ?? '', board: args.board ?? '', limit: args.limit ?? 20, offset: args.offset ?? 0,
+  } }))
+  register('radar_section_rankings', '查看独立分区热度总榜或单平台榜，每区附三条样本。无需话题。', {
+    platform: clusterPlatform, limit: { ...clusterLimit, default: 10 }, refresh: { type: 'boolean', default: true },
+  }, [], (args, signal) => request('/api/sections', { signal, query: {
+    platform: args.platform ?? '', limit: args.limit ?? 10, examples: 3, refresh: args.refresh ?? true,
+  } }))
+  register('radar_section_curves', '按分区名查询热度占比曲线，空平台对比四站。', {
+    section: { type: 'string', minLength: 1, maxLength: 80 }, platform: clusterPlatform,
+    period: { ...options(['24h', '7d', '30d']), default: '24h' },
+  }, ['section'], (args, signal) => request('/api/sections/curves', { signal, query: {
+    section: args.section, platform: args.platform ?? '', range: args.period ?? '24h',
+  } }))
   const drillRange = { ...options(periods), default: '24h' }
   register('radar_topic_clusters', '读取共振总榜、分平台榜及八项动力学。用 cluster_id 下钻。',
     { topic_id: topicId, period, limit: clusterLimit, platform: clusterPlatform,

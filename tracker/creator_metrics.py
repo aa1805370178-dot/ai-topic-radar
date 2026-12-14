@@ -174,6 +174,7 @@ class TopicDynamics:
                   "small_creator_outperformance": dividend, "supply_growth_rate": supply_growth,
                   "supply_saturation_index": saturation}
         return {key: round(value, 4) if isinstance(value, float) else value for key, value in values.items()} | {
+            "supply_recent_works": supply[True], "supply_baseline_works": supply[False],
             "active_platforms": [name for name in self.platforms if name in active],
             "active_platforms_count": len(active), "enabled_platforms_count": len(self.platforms),
             "outperformance_basis": basis, "lifecycle_stage": stage, "lifecycle_label": LIFECYCLE_LABELS[stage],

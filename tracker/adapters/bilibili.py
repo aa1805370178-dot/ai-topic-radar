@@ -1,4 +1,5 @@
 import re
+import time
 from dataclasses import replace
 
 import requests
@@ -8,6 +9,18 @@ from sources import objects
 
 from .base import (MetricPoint, NormalizedWork, PlatformAdapter, Unavailable, clean_text,
                    hashtags, metric_count, normalized_tags, source_ts, unique_works, valid_id, work_url)
+
+
+PARTITIONS = {1001: "影视", 1002: "娱乐", 1003: "音乐", 1004: "舞蹈", 1005: "二次元", 1007: "鬼畜",
+              1008: "游戏", 1010: "知识", 1012: "科技数码", 1013: "汽车", 1014: "时尚美妆",
+              1018: "体育运动", 1020: "美食", 1024: "动物"}
+
+
+def recent_partition(rows, now):
+    # Retired IDs can return HTTP 200 and a complete chart frozen months ago.
+    recent = sum(now - 14 * 86400 <= source_ts(row.get("pubdate")) <= now + 300
+                 for row in rows if isinstance(row, dict))
+    return bool(rows) and recent * 2 > len(rows)
 
 
 class Bilibili(PlatformAdapter):
@@ -128,15 +141,40 @@ class Bilibili(PlatformAdapter):
         return [replace(item, work_id=key)]
 
     def board(self, now, channel):
-        try:
-            rows = self._web("ranking/v2", {"rid": 0, "type": "all"}, channel)["list"]
-            board = "综合排行榜"
-        except Unavailable:
-            rows = self._web("popular", {"pn": 1, "ps": 40}, channel)["list"]
-            board = "热门榜"
-        return [self.board_entry(now, row["title"], rank, url=work_url(self.platform, row["bvid"]),
-                                 board=board) for rank, row in enumerate(rows, 1)
-                if row.get("title") and valid_id(self.platform, str(row.get("bvid", "")))]
+        return self._charts(now, channel, [("综合排行榜", "ranking/v2", {"rid": 0, "type": "all"}),
+                                           ("热门榜", "popular", {"pn": 1, "ps": 40})])
+
+    def partition_boards(self, now):
+        charts = [("分区榜·" + name, "ranking/v2", {"rid": rid, "type": "all"})
+                  for rid, name in PARTITIONS.items()]
+        return self._charts(now, "cookie" if self.cookie else "public", charts, extended=True)
+
+    def _charts(self, now, channel, charts, extended=False):
+        entries = []
+        failure = None
+        deadline = time.monotonic() + 18
+        for board, path, params in charts:
+            if extended and time.monotonic() >= deadline:
+                break
+            try:
+                rows = self._web(path, params, channel)["list"]
+                if not isinstance(rows, list) or (extended and not recent_partition(rows, now)):
+                    raise Unavailable("分区榜样本缺少近期作品")
+                for rank, row in enumerate(rows[:100], 1):
+                    if not isinstance(row, dict) or not row.get("title") or not valid_id(self.platform, str(row.get("bvid", ""))):
+                        continue
+                    entries.append(self.board_entry(now, row["title"], rank, url=work_url(self.platform, row["bvid"]),
+                        board=board, category=row.get("pid_name_v2") or row.get("tnamev2")
+                        or row.get("tname_v2") or row.get("tname")))
+            except (Unavailable, requests.RequestException, OSError, KeyError, TypeError, ValueError) as exc:
+                failure = exc
+                if extended and (getattr(exc, "blocked", False) or isinstance(exc, OSError)):
+                    break
+            if extended:
+                time.sleep(.35)
+        if not entries and failure:
+            raise failure
+        return entries
 
     def verify_cookie(self):
         return self._web("nav", channel="cookie").get("isLogin") is True

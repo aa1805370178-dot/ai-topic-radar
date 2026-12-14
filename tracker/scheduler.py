@@ -83,6 +83,12 @@ class Scheduler:
         self.tick_seconds = tick_seconds
         self.lock = threading.RLock()
         self.board_lock = threading.Lock()
+        self.section_lock = threading.Lock()
+        self.sections_checked = 0
+        self.history_lock = threading.Lock()
+        self.history_ready = False
+        self.section_task = None
+        self.board_cluster_task = None
         self.board_cache = (0, {})
         self.stop_event = threading.Event()
         self.clock_stop = threading.Event()
@@ -104,6 +110,28 @@ class Scheduler:
                 self.thread = threading.Thread(target=self._loop, name="tracker-clock", daemon=True)
                 self.thread.start()
 
+    def refresh_sections(self):
+        from .sections import refresh
+
+        with self.section_lock:
+            now = now_ts()
+            if now - self.sections_checked >= 300:
+                refresh(self, now)
+                self.sections_checked = now_ts()
+                if self.thread is not None:
+                    with self.db.connect() as conn:
+                        enabled = conn.execute("SELECT 1 FROM section_groups WHERE id=1").fetchone()
+                    if enabled or self.board_cluster_task is not None:
+                        from .board_clusters import view
+                        if view(self.db, limit=0)["status"] != "ready":
+                            self.group_boards()
+
+    def group_boards(self):
+        from .board_clusters import compute
+        with self.lock:
+            if not self.board_cluster_task or self.board_cluster_task.done():
+                self.board_cluster_task = self.cluster_pool.submit(compute, self.db)
+
     def _loop(self):
         while not self.clock_stop.is_set():
             with self.lock:
@@ -111,6 +139,9 @@ class Scheduler:
             try:
                 self.schedule_maintenance()
                 self.trigger_all(force=False)
+                if (self.sections_checked and now_ts() - self.sections_checked >= HOUR
+                        and (self.section_task is None or self.section_task.done())):
+                    self.section_task = self.maintenance_pool.submit(self.refresh_sections)
             except Exception:
                 # A temporary filesystem or SQLite error should not stop scheduled checks.
                 pass
@@ -398,7 +429,8 @@ class Scheduler:
             provider = "public_boards"
         self._check(lost)
         if items:
-            self.db.save_boards([replace(item, title=redact(item.title)) for item in items])
+            self.db.save_boards([replace(item, title=redact(item.title), category=redact(item.category))
+                                 for item in items])
         matched = sum(matches(item.title, topic) for item in items)
         if items:
             notes.append(f"热榜命中 {matched}/{len(items)}")

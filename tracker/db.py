@@ -10,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 from . import DATA_DIR, METRICS, PLATFORMS, ROOT, engagement
 
 DEFAULT_DB = DATA_DIR / "radar.sqlite"
+# Topic saves may have to wait for a sampling or maintenance transaction.
+TOPIC_SAVE_TIMEOUT = 60
 HOUR = 3600
 DAY = 24 * HOUR
 TIER_INTERVALS = {"warm": 5 * HOUR, "cold": DAY}
@@ -109,6 +111,27 @@ CREATE TABLE IF NOT EXISTS topic_timeseries (
 """
 
 SCHEMA += """
+CREATE TABLE IF NOT EXISTS section_vectors (
+    model TEXT NOT NULL, digest TEXT NOT NULL, vector BLOB NOT NULL,
+    PRIMARY KEY (model, digest)
+);
+CREATE TABLE IF NOT EXISTS section_groups (
+    id INTEGER PRIMARY KEY CHECK(id=1), signature TEXT NOT NULL, ts INTEGER NOT NULL, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS section_samples (
+    platform TEXT NOT NULL, board TEXT NOT NULL, ts INTEGER NOT NULL, items TEXT NOT NULL,
+    PRIMARY KEY(platform, board, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_section_samples_ts ON section_samples(ts);
+CREATE TABLE IF NOT EXISTS section_history (
+    platform TEXT NOT NULL, hour INTEGER NOT NULL, ts INTEGER NOT NULL,
+    scores TEXT NOT NULL, PRIMARY KEY(platform, hour)
+);
+CREATE TABLE IF NOT EXISTS section_boards (
+    platform TEXT PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    items TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS board_snapshots (
     platform TEXT NOT NULL,
     board TEXT NOT NULL DEFAULT '主榜',
@@ -325,9 +348,9 @@ class Database:
         self.path = Path(path)
 
     @contextmanager
-    def connect(self, *, write=False):
+    def connect(self, *, write=False, timeout=15):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=15)
+        conn = sqlite3.connect(self.path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         conn.create_function("safe_url", 1, safe_url, deterministic=True)
         try:
@@ -363,7 +386,7 @@ class Database:
     def create_topic(self, **values):
         from .analytics import aggregate_topic
 
-        with self.connect(write=True) as conn:
+        with self.connect(write=True, timeout=TOPIC_SAVE_TIMEOUT) as conn:
             topic = insert_topic(conn, **values)
             aggregate_topic(conn, topic)
             return topic
@@ -371,21 +394,28 @@ class Database:
     def update_topic(self, topic_id, values):
         from .analytics import aggregate_topic
 
-        fields = {}
-        for key, value in values.items():
-            if key in ("keywords", "exclude", "platforms"):
-                fields[f"{key}_json"] = json.dumps(value, ensure_ascii=False)
-            elif key in ("name", "notes", "status", "interval_minutes", "discover_every_n"):
-                fields[key] = value
-        with self.connect(write=True) as conn:
-            if fields:
-                fields["updated_at"] = now_ts()
-                assignments = ",".join(f"{field}=?" for field in fields)
-                conn.execute(f"UPDATE topics SET {assignments} WHERE id=?", (*fields.values(), topic_id))
-                if values.keys() & {"keywords", "exclude", "platforms"}:
-                    conn.execute("UPDATE topics SET last_discovered_at=0 WHERE id=?", (topic_id,))
+        filters = {"keywords", "exclude", "platforms"}
+        editable = filters | {"name", "notes", "status", "interval_minutes", "discover_every_n"}
+        with self.connect(write=True, timeout=TOPIC_SAVE_TIMEOUT) as conn:
             topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
-            if topic and values.keys() & {"keywords", "exclude", "platforms", "interval_minutes"}:
+            if topic is None:
+                return None
+            changes = {key: value for key, value in values.items() if key in editable and value != topic[key]}
+            if not changes:
+                return topic
+            fields = {"updated_at": now_ts()}
+            for key, value in changes.items():
+                if key in filters:
+                    fields[f"{key}_json"] = json.dumps(value, ensure_ascii=False)
+                else:
+                    fields[key] = value
+            filters_changed = bool(changes.keys() & filters)
+            if filters_changed:
+                fields["last_discovered_at"] = 0
+            assignments = ",".join(f"{field}=?" for field in fields)
+            conn.execute(f"UPDATE topics SET {assignments} WHERE id=?", (*fields.values(), topic_id))
+            topic = topic_row(conn.execute("SELECT * FROM topics WHERE id=?", (topic_id,)).fetchone())
+            if filters_changed or "interval_minutes" in changes:
                 aggregate_topic(conn, topic)
             return topic
 
@@ -532,8 +562,11 @@ class Database:
                          (ts, topic_id, platform, work_id))
 
     def save_boards(self, entries):
+        from .sections import cache_boards
+
         with self.connect(write=True) as conn:
             self._store_boards(conn, entries)
+            cache_boards(conn, entries)
 
     def _store_boards(self, conn, entries):
         conn.executemany("""INSERT INTO board_snapshots VALUES (?,?,?,?,?,?,?)

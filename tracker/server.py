@@ -2,7 +2,7 @@
 import hashlib
 import os
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -15,10 +15,11 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from pydantic.json_schema import SkipJsonSchema
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import PLATFORMS, ROOT, VERSION
+from . import PLATFORMS, ROOT, VERSION, board_clusters, sections
 from .adapters import verify_credentials
 from .adapters.base import BoardEntry, MetricPoint, NormalizedWork, clean_text, parse_work_url, work_url
-from .analytics import aggregate_topic, curves, lifecycle_fields, list_works, topic_metrics, topic_summary, work_history
+from .board_stats import board_report
+from .analytics import RANGES, aggregate_topic, curves, lifecycle_fields, list_works, topic_metrics, topic_summary, work_history
 from .analyzer import (MAX_TEMPLATE, AgentConfig, AgentConfigError, AnalysisBusy, Analyzer, build_agent_summary,
                        vault_redactor)
 from .clustering import (ClusterSort, ClusteringBusy, ClusteringUnavailable, DriveType, ZeroCostTopicEngine,
@@ -131,7 +132,7 @@ class IngestWork(IngestModel):
 
 class IngestBoard(IngestModel):
     platform: Platform
-    board: str = "外部热榜"
+    board: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = "外部热榜"
     title: IngestTitle
     rank: Annotated[int, Field(ge=1, le=2**53-1)]
     heat: OptionalIngestInt = None
@@ -268,7 +269,7 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
             app.state.scheduler.stop()
             browser.close()
 
-    app = FastAPI(title="AI 热点雷达", version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title="热点雷达", version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
     @app.middleware("http")
@@ -283,7 +284,7 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
                 response = await call_next(request)
             except Exception:
                 response = JSONResponse({"detail": "本地服务暂时无法完成请求"}, status_code=500)
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith(("/api/", "/assets/")) or request.url.path == "/":
             response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -315,9 +316,64 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     def agent_output(value):
         return redact_agent_fields(value, vault_redactor(vault))
 
+    @contextmanager
+    def topic_save():
+        try:
+            yield
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "话题名已存在") from None
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise HTTPException(503, "数据库正在写入，请稍后重试保存话题") from None
+            raise
+
     @app.get("/ping")
     def ping():
         return {"ok": True, "service": "ai-topic-radar", "version": VERSION}
+
+    @app.post("/api/sections/clusters", status_code=202)
+    def group_chart_titles():
+        app.state.scheduler.group_boards()
+        return {"status": "queued"}
+
+    @app.get("/api/sections/clusters")
+    def chart_groups(platform: ClusterPlatform = "", limit: Annotated[int, Query(ge=1, le=100)] = 20):
+        result = board_clusters.view(db, platform, limit)
+        task = app.state.scheduler.board_cluster_task
+        if task is not None:
+            if not task.done():
+                result["status"] = "running"
+            elif (exc := task.exception()) is not None and result["status"] != "ready":
+                result.update(status="error", message=str(exc) if isinstance(exc, (ClusteringBusy, ClusteringUnavailable))
+                              else "聚类失败，请检查本机模型环境。")
+        return agent_output(result)
+
+    @app.get("/api/sections/samples")
+    def section_samples(platform: ClusterPlatform = "", board: Annotated[str, Query(max_length=80)] = "",
+                        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+                        offset: Annotated[int, Query(ge=0, le=2147483647)] = 0):
+        return agent_output(sections.sample_history(db, now_ts(), platform, board, limit, offset))
+
+    @app.get("/api/sections/curves")
+    def section_curves(section: Annotated[str, Query(min_length=1, max_length=80)],
+                       platform: ClusterPlatform = "", range: Literal["24h", "7d", "30d"] = "24h"):
+        scheduler = app.state.scheduler
+        with scheduler.history_lock:
+            if not scheduler.history_ready:
+                sections.backfill(db, now_ts())
+                scheduler.history_ready = True
+        return sections.curves(db, now_ts(), section, platform, range)
+
+    @app.get("/api/sections")
+    def section_rankings(platform: ClusterPlatform = "", limit: Annotated[int, Query(ge=1, le=100)] = 100,
+                         examples: Annotated[int, Query(ge=1, le=200)] = 200, refresh: bool = False):
+        """独立分区榜。只缓存平台整榜，不写入关键词指标。"""
+        scheduler = app.state.scheduler
+        if refresh:
+            scheduler.refresh_sections()
+        result = sections.rankings(db, now_ts(), platform, limit, examples)
+        return agent_output(result | {"checked_at": scheduler.sections_checked})
 
     @app.get("/api/agent/summary")
     def agent_summary(topic_id: int | None = None, range: Period = "24h",
@@ -400,12 +456,14 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
             "action": body.action, "topic_id": body.topic_id, "tasks": tasks}
 
     @app.get("/api/overview")
-    def overview():
+    def overview(include_metrics: bool = True):
         now = now_ts()
         with db.connect() as conn:
-            topics = [topic | topic_summary(conn, topic, now) for topic in map(topic_row, conn.execute("""
+            rows = conn.execute("""
                 SELECT t.*,s.clustered_at FROM topics t LEFT JOIN topic_cluster_state s ON s.topic_id=t.id
-                ORDER BY t.id"""))]
+                ORDER BY t.id""")
+            topics = [topic | topic_summary(conn, topic, now, include_metrics=include_metrics)
+                      for topic in map(topic_row, rows)]
             tracked = conn.execute("""SELECT COUNT(*) FROM (SELECT DISTINCT tw.platform,tw.work_id
                 FROM topic_works tw JOIN topics t ON t.id=tw.topic_id
                 JOIN json_each(t.platforms_json) p ON p.value=tw.platform)""").fetchone()[0]
@@ -425,10 +483,8 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
 
     @app.post("/api/topics", status_code=201)
     def create_topic(body: TopicInput):
-        try:
+        with topic_save():
             topic = db.create_topic(**body.model_dump())
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, "话题名已存在") from None
         return agent_output(topic)
 
     @app.post("/api/topics/sample", status_code=202)
@@ -448,12 +504,9 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
 
     @app.patch("/api/topics/{topic_id}")
     def update_topic(topic_id: int, body: TopicPatch):
-        get_topic(topic_id)
         changes = body.model_dump(exclude_unset=True)
-        try:
-            topic = db.update_topic(topic_id, changes)
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, "话题名已存在") from None
+        with topic_save():
+            topic = db.update_topic(topic_id, changes) if 0 < topic_id < 2**63 else None
         if topic is None:
             raise HTTPException(404, "话题不存在")
         return agent_output(topic)
@@ -560,6 +613,20 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         with db.connect() as conn:
             return maintenance_status(conn)
 
+    @app.get("/api/topics/{topic_id}/boards")
+    def topic_boards(topic_id: int, range: Period = "24h", platform: Platform | None = None,
+                     board: str | None = None, limit: Annotated[int, Query(ge=1, le=100)] = 20,
+                     offset: Annotated[int, Query(ge=0, le=2**31-1)] = 0):
+        topic = get_topic(topic_id)
+        if platform and platform not in topic["platforms"]:
+            raise HTTPException(422, "未追踪该平台")
+        now = now_ts()
+        start = max(0, now-RANGES[range]) if RANGES[range] else 0
+        with db.connect() as conn:
+            result = board_report(conn, topic, start, now, platforms=[platform] if platform else None,
+                                  board=board, limit=limit, offset=offset)
+        return agent_output(result)
+
     @app.get("/api/topics/{topic_id}/curves")
     def curve(topic_id: int, range: Period = "7d", granularity: Granularity = "hour",
               metric: Metric = "normalized_index", platforms: str | None = None):
@@ -569,7 +636,8 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
             raise HTTPException(422, "平台参数无效")
         selected = [name for name in selected if name in topic["platforms"]]
         with db.connect() as conn:
-            return curves(conn, topic, range, granularity, metric, selected)
+            response = curves(conn, topic, range, granularity, metric, selected)
+        return agent_output(response) if metric == "board_rank" else response
 
     @app.get("/api/topics/{topic_id}/works")
     def works(topic_id: int, platform: Platform | None = None, bucket_ts: Annotated[int | None, Query(ge=0,

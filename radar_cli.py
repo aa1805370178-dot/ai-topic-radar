@@ -52,7 +52,7 @@ def print_cluster_table(result):
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="AI 热点雷达 · 本地话题追踪")
+    parser = argparse.ArgumentParser(description="热点雷达 · 本地话题追踪")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite 数据库路径")
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", help="启动本机后台")
@@ -61,6 +61,9 @@ def main():
     run = commands.add_parser("run-once", help="采集全部启用话题或指定话题")
     run.add_argument("--topic-id", type=int)
     run.add_argument("--due", action="store_true", help="只采集已到期的启用话题")
+    doctor = commands.add_parser("doctor", help="检查向量化环境，默认不下载模型或修改数据库")
+    doctor.add_argument("--probe", choices=("cpu", "gpu"), help="实际编码两条测试文本，首次可能下载模型")
+    doctor.add_argument("--offline", action="store_true", help="仅使用本机缓存")
     commands.add_parser("mcp", help="启动 Agent MCP stdio 服务")
     cluster = commands.add_parser("cluster", help="运行本地语义清洗与聚类")
     cluster.add_argument("--topic-id", required=True, type=int)
@@ -105,6 +108,12 @@ def main():
     add.add_argument("--discover-every-n", type=int, default=2)
     commands.add_parser("auth-status", help="显示脱敏后的凭证状态")
     args = parser.parse_args()
+
+    if args.command == "doctor":
+        from tracker.model_check import check_environment
+        result = check_environment(args.probe, args.offline)
+        output(result)
+        return int(bool(args.probe and not result["probe"]["ok"]))
 
     if args.command == "mcp":
         from tracker.mcp_server import run as serve_mcp

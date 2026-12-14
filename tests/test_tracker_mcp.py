@@ -28,7 +28,7 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 self.assertEqual(set(tools), {"radar_agent_summary", "radar_traffic_summary", "radar_topic_curves", "radar_topic_clusters",
                                               "radar_cluster_works", "radar_work_history",
-                                             "radar_list_topics",
+                                             "radar_list_topics", "radar_topic_boards", "radar_board_clusters", "radar_chart_samples", "radar_section_rankings", "radar_section_curves",
                                              "radar_manage_topic", "radar_pin_work", "radar_ingest_metrics", "radar_run_sample",
                                              "radar_schedule_status", "radar_auth_status"})
                 self.assertNotIn("ctx", tools["radar_traffic_summary"].inputSchema["properties"])
@@ -39,6 +39,11 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(secret, result.model_dump_json())
                     return result.structuredContent
 
+                self.assertEqual((await call("chart_samples"))["boards"], [])
+                board = await call("section_rankings", refresh=False)
+                self.assertEqual(board["sections"], [])
+                self.assertEqual((await call("board_clusters"))["status"], "missing")
+                self.assertEqual((await call("section_curves", section="游戏"))["series"]["B站"], [])
                 topics = await call("list_topics")
                 self.assertEqual(topics["result"][0]["status"], "paused")
                 created = await call("manage_topic", action="create", name="MCP 测试话题",
@@ -62,6 +67,8 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                                     works=[work | {"comments": 2, "ts": ts},
                                            work | {"comments": 5, "ts": ts + HOUR}])
                 self.assertEqual(ingest["source"], "mcp_ingest")
+                report = await call("topic_boards", topic_id=topic_id)
+                self.assertEqual(report["boards"][0]["items"][0]["best_rank"], 2)
                 self.assertEqual((ingest["works_ingested"], ingest["metrics_written"], ingest["boards_ingested"]),
                                  (2, 2, 1))
                 self.assertGreater(ingest["timeseries_updated"], 0)

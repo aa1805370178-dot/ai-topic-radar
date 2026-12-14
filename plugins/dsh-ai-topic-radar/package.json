@@ -1,7 +1,7 @@
 {
   "name": "dsh-ai-topic-radar",
   "version": "2.0.0",
-  "description": "Local AI Topic Radar analytics and sampling tools for DeepSeek Harness",
+  "description": "Local Topic Radar analytics and sampling tools for DeepSeek Harness",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

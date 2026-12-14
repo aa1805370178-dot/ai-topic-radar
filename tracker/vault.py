@@ -75,7 +75,7 @@ def redact_agent_fields(value, redact, field=None):
     if isinstance(value, list):
         return [redact_agent_fields(item, redact, field) for item in value]
     if isinstance(value, str) and field in {
-            "name", "title", "display_title", "macro_label", "author", "notes",
+            "name", "title", "titles", "board", "category", "section", "display_title", "macro_label", "author", "notes",
             "keywords", "exclude", "url", "work_id", "focus", "auth_status"}:
         result = redact(value)
         return "" if field == "url" and result != value else result

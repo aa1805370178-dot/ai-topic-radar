@@ -65,6 +65,7 @@ class BoardEntry:
     heat: int | None = None
     url: str = ""
     board: str = "公开热榜"
+    category: str = ""
 
 
 @dataclass(frozen=True)
@@ -438,5 +439,6 @@ class PlatformAdapter:
                 return [work]
         raise Unavailable("未取得作品计数")
 
-    def board_entry(self, now, title, rank, *, heat=None, url="", board="主榜"):
-        return BoardEntry(self.platform, now, clean_text(title), rank, metric_count(heat), safe_url(url), board)
+    def board_entry(self, now, title, rank, *, heat=None, url="", board="主榜", category=""):
+        return BoardEntry(self.platform, now, clean_text(title), rank, metric_count(heat), safe_url(url), board,
+                          clean_text(category, 40) if isinstance(category, str) else "")

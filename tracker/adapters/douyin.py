@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from daily_sources import DOUYIN
@@ -126,6 +127,20 @@ class Douyin(PlatformAdapter):
         return self.select_work(doc, key)
 
     def board(self, now, channel):
+        if channel == "public":
+            doc = self.http("https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/")
+            if doc.get("status_code") != 0 or not isinstance(doc.get("word_list"), list):
+                raise Unavailable("抖音公开榜无效")
+            stamp = datetime.fromisoformat(doc["active_time"])
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone(timedelta(hours=8)))
+            stamp = int(stamp.timestamp())
+            if not -300 <= now - stamp <= 10800:
+                raise Unavailable("抖音公开榜已过期")
+            return [self.board_entry(stamp, title, rank, heat=row.get("hot_value"), board="实时热点榜",
+                                     url=self.home+"search/"+quote(title, safe=""))
+                    for rank, row in enumerate(doc["word_list"][:50], 1)
+                    if isinstance(row, dict) and (title := clean_text(row.get("word")))]
         if channel != "open_api":
             return super().board(now, channel)
         self.get_open_token()

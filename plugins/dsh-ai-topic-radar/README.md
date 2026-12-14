@@ -1,12 +1,18 @@
-# AI 热点雷达 · DeepSeek Harness
+# 热点雷达 · DeepSeek Harness
 
 > **合规提示**　通过插件触发采样时，仅使用个人合法授权的凭证进行低频测试，遵守目标平台《用户服务协议》、`robots.txt` 和适用法律。[完整免责声明](../../DISCLAIMER.md)
 
-原生 DSH 插件，用于查询本地雷达的流量摘要、平台曲线、采样队列和认证覆盖，也可写入外部观测。需要 Node.js 22.5+、DSH 0.2.0-rc.2+ 和已安装的 AI 热点雷达。
+原生 DSH 插件，用于查询本地雷达的流量摘要、平台曲线、采样队列和认证覆盖，也可写入外部观测。需要 Node.js 22.5+、DSH 0.2.0-rc.2+ 和已安装的 热点雷达。
 
 **① 多平台采集 → ② 本地零成本语义清洗聚类 + 8 项算法动力学指标 → ③ 通用 Agent 接入分析**
 
 雷达把 B站、微博、抖音、小红书和外部观测写入本地 SQLite。有 CUDA 和 `sentence-transformers` 时自动优先使用 `Qwen/Qwen3-Embedding-0.6B`（GPU FP16），无 CUDA 时自动回退到 `BAAI/bge-small-zh-v1.5`（CPU）。DSH 可读取聚类、代表作和八项指标，供 Agent 核验一手来源。
+
+用 `radar_section_rankings(platform="")` 读独立分区总榜，选定分区后用 `radar_section_curves(section="游戏", period="24h")` 比较各平台热度。单平台查询时两次均传同一平台名。分区占比由雷达根据榜位计算，标题推断结果请结合原始链接核实。
+
+使用 `radar_chart_samples(platform="B站", board="分区榜·游戏")` 核对近 24 小时的具体榜位。省略榜名时先读 boards 中的可用榜单，按 has_more 翻页。B站扩展分区榜参与整榜聚类，不计入综合类榜单的分区占比。区分末次名次与历史最佳名次，注意镜像更新时间和上游内容更新可能不同。
+
+按关键词查榜请调用 `radar_topic_boards(topic_id=1)` 并分别核对每张榜的登顶记录。若需要跨站相似内容，先在面板运行「整榜语义聚类」，再调用 `radar_board_clusters()` 读取结果。两项均以已采集样本为限。
 
 ## 安装 DSH 插件
 

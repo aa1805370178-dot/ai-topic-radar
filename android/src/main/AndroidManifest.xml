@@ -3,7 +3,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
-    <application android:label="AI 热点雷达" android:icon="@drawable/radar" android:theme="@android:style/Theme.Material.Light.NoActionBar"
+    <application android:label="热点雷达" android:icon="@drawable/radar" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false" android:usesCleartextTraffic="false">
         <activity android:name=".RadarActivity" android:exported="true">
             <intent-filter>

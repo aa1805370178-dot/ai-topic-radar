@@ -67,7 +67,9 @@ class TopicDynamicsTests(unittest.TestCase):
         self.assertEqual((result["lifecycle_stage"], result["lifecycle_label"]), ("saturated", "饱和期"))
         subgroup = dynamics.metrics([("B站", "small"), ("B站", "repeat")])
         self.assertEqual((subgroup["new_authors_growth"], subgroup["new_works_velocity"]), (1, 1))
+        self.assertEqual((subgroup["supply_recent_works"], subgroup["supply_baseline_works"]), (2, 0))
         self.assertIsNone(subgroup["supply_growth_rate"])
+        self.assertIsNone(subgroup["supply_saturation_index"])
 
     def test_engagement_fallback_and_observed_zero_views(self):
         with self.db.connect(write=True) as conn:

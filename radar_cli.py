@@ -65,6 +65,14 @@ def main():
     doctor.add_argument("--probe", choices=("cpu", "gpu"), help="实际编码两条测试文本，首次可能下载模型")
     doctor.add_argument("--offline", action="store_true", help="仅使用本机缓存")
     commands.add_parser("mcp", help="启动 Agent MCP stdio 服务")
+    trends = commands.add_parser("platform-trends", help="按单项指标查看平台事件")
+    trends.add_argument("--platform", required=True, choices=PLATFORMS)
+    from typing import get_args
+    from tracker.platform_trends import TrendSort
+    trends.add_argument("--topic-id", type=int)
+    trends.add_argument("--sort-by", choices=get_args(TrendSort), default="heat")
+    trends.add_argument("--hours", type=int, choices=range(1, 13), default=3)
+    trends.add_argument("--limit", type=int, choices=range(1, 11), default=5)
     cluster = commands.add_parser("cluster", help="运行本地语义清洗与聚类")
     cluster.add_argument("--topic-id", required=True, type=int)
     cluster.add_argument("--window-hours", type=int, default=72)
@@ -144,6 +152,22 @@ def main():
         output({"topics": len(selected), "rows": rows})
         return 0
     vault = Vault(db.path.parent / "secrets.json")
+    if args.command == "platform-trends":
+        from tracker.analyzer import vault_redactor
+        from tracker.db import now_ts
+        from tracker.platform_trends import platform_trends
+
+        if not db.path.is_file():
+            parser.error("SQLite 数据库不存在")
+        db.initialize()
+        if args.topic_id is not None:
+            topic = db.topic(args.topic_id) if 0 < args.topic_id < 2**63 else None
+            if not topic or args.platform not in topic["platforms"]:
+                parser.error("话题不存在或未追踪该平台")
+        with db.connect() as conn:
+            result = platform_trends(conn, args.platform, args.topic_id, now_ts(), args.hours, args.limit, args.sort_by)
+        output(redact_agent_fields(result, vault_redactor(vault)))
+        return 0
     if args.command == "auth-status":
         try:
             output(vault.status())

@@ -19,6 +19,7 @@ from .adapters.public_boards import fetch_public_boards
 from .analytics import aggregate_topic, matches, topic_max_gap
 from .clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
 from .db import DAY, HOUR, now_ts
+from .sections import BACKGROUND_INTERVAL, CHECK_INTERVAL
 from .vault import VaultError
 
 WINDOWS_TASK = "Lux-AI-Topic-Radar-Tracker"
@@ -115,7 +116,7 @@ class Scheduler:
 
         with self.section_lock:
             now = now_ts()
-            if now - self.sections_checked >= 300:
+            if now - self.sections_checked >= CHECK_INTERVAL:
                 refresh(self, now)
                 self.sections_checked = now_ts()
                 if self.thread is not None:
@@ -139,8 +140,9 @@ class Scheduler:
             try:
                 self.schedule_maintenance()
                 self.trigger_all(force=False)
-                if (self.sections_checked and now_ts() - self.sections_checked >= HOUR
-                        and (self.section_task is None or self.section_task.done())):
+                if (now_ts() - self.sections_checked >= BACKGROUND_INTERVAL
+                        and (self.section_task is None or self.section_task.done())
+                        and (self.sections_checked or any(t["status"] == "active" for t in self.db.topics()))):
                     self.section_task = self.maintenance_pool.submit(self.refresh_sections)
             except Exception:
                 # A temporary filesystem or SQLite error should not stop scheduled checks.
@@ -494,7 +496,14 @@ class Scheduler:
                                                                     item.metrics, result.adapter):
                     self.db.record_attempt(conn, topic["id"], platform, item.work_id, ts, True)
                     sampled += 1
+            enrolled = 0
+            if platform == "B站" and topic.get("status") == "active":
+                from .trend_evidence import enroll_board_hits
+                enrolled = enroll_board_hits(self.db, conn, topic, ts)
+                added += enrolled
         notes = list(result.notes)
+        if enrolled:
+            notes.append(f"榜单补入回访队列 {enrolled} 条")
         if not result.items and platform != "B站":
             notes.append("作品发现不可用时仍记录公开热榜")
         self._log(topic["id"], platform, "discover", started, result.adapter, result.ok, added, sampled, notes)

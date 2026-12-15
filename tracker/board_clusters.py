@@ -5,7 +5,7 @@ from collections import defaultdict
 
 from .clustering import CPU_MODEL, GPU_MODEL, ClusteringUnavailable, ZeroCostTopicEngine, prefer_qwen, unit_vectors
 from .db import now_ts
-from .sections import snapshot_data
+from .sections import MAX_AGE, snapshot_data
 
 MIN_SIMILARITY = .80
 
@@ -34,9 +34,41 @@ def encode(engine, model, texts):
     return unit_vectors([cache[digest(title)] for title in texts])
 
 
+def similarity_links(keys, vectors):
+    """Sparse, query-independent edges. Keep the cosine value, not just the cluster id."""
+    import numpy as np
+
+    links = defaultdict(dict)
+    for start in range(0, len(keys), 256):
+        matrix = vectors[start:start + 256] @ vectors.T
+        for i, j in zip(*np.where(matrix > MIN_SIMILARITY)):
+            if i + start < j:
+                a, b = keys[i + start], keys[j]
+                links[a][b] = links[b][a] = min(1., round(float(matrix[i, j]), 6))
+    return dict(links)
+
+
+def cluster_titles(texts, vectors):
+    from sklearn.cluster import AgglomerativeClustering
+
+    labels = [0] if len(texts) == 1 else AgglomerativeClustering(
+        n_clusters=None, metric="cosine", linkage="complete",
+        distance_threshold=1 - MIN_SIMILARITY).fit_predict(vectors)
+    groups = defaultdict(list)
+    for index, label in enumerate(labels):
+        groups[int(label)].append(index)
+    mapping = {}
+    for indices in groups.values():
+        center = vectors[indices].mean(axis=0)
+        medoid = indices[int((vectors[indices] @ center).argmax())]
+        for i in indices:
+            mapping[digest(texts[i])] = texts[medoid]
+    return mapping
+
+
 def compute(db):
     try:
-        from sklearn.cluster import AgglomerativeClustering
+        import sklearn.cluster  # noqa: F401
     except ImportError:
         raise ClusteringUnavailable("未安装语义模块，请按部署指南安装 requirements-cluster.txt。") from None
     engine = ZeroCostTopicEngine(db)
@@ -44,7 +76,14 @@ def compute(db):
         _, entries = snapshot_data(db, now_ts(), expanded=True)
         if len(entries) < 2:
             raise ClusteringUnavailable("有效榜单条目不足，请先刷新榜单。")
-        texts = list(dict.fromkeys(entry["title"] for entry in entries))
+        charts = list(dict.fromkeys(entry["title"] for entry in entries))
+        with db.connect() as conn:
+            latest = conn.execute("SELECT ts,items FROM bili_reference ORDER BY ts DESC LIMIT 1").fetchone()
+        batch = json.loads(latest["items"]) if latest and 0 <= now_ts() - latest["ts"] <= MAX_AGE else {}
+        videos = batch if isinstance(batch, list) else batch.get("videos", [])
+        uploads = list(dict.fromkeys(v["title"] for v in videos if "新投稿" in v.get("sources", [v["source"]])))
+        reference = list(dict.fromkeys(v["title"] for v in videos if v["source"] != "新投稿"))
+        texts = list(dict.fromkeys(charts + uploads + reference))
         for model in ([GPU_MODEL, CPU_MODEL] if prefer_qwen() else [CPU_MODEL]):
             try:
                 vectors = encode(engine, model, texts)
@@ -52,21 +91,25 @@ def compute(db):
             except (ImportError, OSError, RuntimeError, TypeError, ValueError):
                 if model == CPU_MODEL:
                     raise ClusteringUnavailable("向量化失败，请用 doctor 检查模型和显存。") from None
-        labels = [0] if len(texts) == 1 else AgglomerativeClustering(
-            n_clusters=None, metric="cosine", linkage="complete",
-            distance_threshold=1 - MIN_SIMILARITY).fit_predict(vectors)
-        groups = defaultdict(list)
-        for index, label in enumerate(labels):
-            groups[int(label)].append(index)
-        mapping = {}
-        for indices in groups.values():
-            center = vectors[indices].mean(axis=0)
-            medoid = indices[int((vectors[indices] @ center).argmax())]
-            for i in indices:
-                mapping[digest(texts[i])] = texts[medoid]
-        result = {"model_name": model, "mapping": mapping}
+        mapping = cluster_titles(charts, vectors[:len(charts)])
+        index = {t: i for i, t in enumerate(texts)}
+        upload_map = cluster_titles(uploads, vectors[[index[t] for t in uploads]]) if uploads else {}
+        result = {"model_name": model, "mapping": mapping, "upload_mapping": upload_map,
+                  "links": similarity_links([digest(t) for t in texts], vectors)}
+        freeze = videos and isinstance(batch, dict) and "semantic" not in batch
+        if freeze:
+            # Cluster the exact hourly comparison population, independent of other chart refreshes.
+            frozen = cluster_titles(reference, vectors[[index[t] for t in reference]]) if reference else {}
+            keys = frozen.keys() | upload_map.keys()
+            edges = {key: {k: v for k, v in links.items() if k in keys}
+                     for key, links in result["links"].items() if key in keys}
+            batch["semantic"] = result | {"ts": now_ts(), "mapping": frozen, "links": edges}
         with db.connect(write=True) as conn:
             engine._renew(conn, token)
+            if freeze:
+                # Freeze the first mapping with this batch. A later chart refresh must not replace it.
+                conn.execute("UPDATE bili_reference SET items=? WHERE ts=? AND items=?",
+                             (json.dumps(batch, ensure_ascii=False), latest["ts"], latest["items"]))
             conn.execute("DELETE FROM section_vectors")
             conn.executemany("INSERT INTO section_vectors VALUES(?,?,?)",
                              [(model, digest(t), v.astype("<f4").tobytes()) for t, v in zip(texts, vectors)])

@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS topic_works (
     topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
     platform TEXT NOT NULL,
     work_id TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'discovery', -- discovery | manual_pin | legacy_import
+    source TEXT NOT NULL DEFAULT 'discovery', -- discovery | board | manual_pin | legacy_import
     pinned INTEGER NOT NULL DEFAULT 0,
     tracking_tier TEXT NOT NULL DEFAULT 'hot', -- hot | warm | cold | stopped
     added_at INTEGER NOT NULL,
@@ -111,6 +111,9 @@ CREATE TABLE IF NOT EXISTS topic_timeseries (
 """
 
 SCHEMA += """
+CREATE TABLE IF NOT EXISTS bili_reference (
+    ts INTEGER PRIMARY KEY, items TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS section_vectors (
     model TEXT NOT NULL, digest TEXT NOT NULL, vector BLOB NOT NULL,
     PRIMARY KEY (model, digest)
@@ -207,6 +210,26 @@ CREATE TABLE IF NOT EXISTS cluster_members (
     FOREIGN KEY (topic_id, platform, work_id) REFERENCES topic_works ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_cluster_members_cluster ON cluster_members(topic_id,cluster_id);
+CREATE TABLE IF NOT EXISTS event_runs (
+    run_id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    ts INTEGER NOT NULL, model TEXT NOT NULL, version TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_event_runs_topic ON event_runs(topic_id,ts,run_id);
+CREATE TABLE IF NOT EXISTS event_snapshots (
+    run_id INTEGER NOT NULL REFERENCES event_runs(run_id) ON DELETE CASCADE,
+    event_id INTEGER NOT NULL, title TEXT NOT NULL, keywords TEXT NOT NULL, macro_group INTEGER NOT NULL,
+    members TEXT NOT NULL, metrics TEXT NOT NULL, state TEXT NOT NULL,
+    PRIMARY KEY(run_id,event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_event_snapshots_event ON event_snapshots(event_id,run_id);
+CREATE TABLE IF NOT EXISTS event_links (
+    run_id INTEGER NOT NULL REFERENCES event_runs(run_id) ON DELETE CASCADE,
+    parent_run INTEGER NOT NULL REFERENCES event_runs(run_id) ON DELETE CASCADE,
+    parent INTEGER NOT NULL, child INTEGER NOT NULL, kind TEXT NOT NULL,
+    shared INTEGER NOT NULL, cosine REAL,
+    PRIMARY KEY(run_id,parent,child,kind)
+);
+CREATE INDEX IF NOT EXISTS idx_event_links_parent ON event_links(parent,parent_run);
 CREATE TABLE IF NOT EXISTS cluster_timeseries (
     cluster_id INTEGER NOT NULL REFERENCES discovered_clusters(cluster_id) ON DELETE CASCADE,
     bucket_ts INTEGER NOT NULL, delta_engagement REAL NOT NULL DEFAULT 0,
@@ -369,7 +392,11 @@ class Database:
             conn.executescript(SCHEMA)
         finally:
             conn.close()
-        return migrate_legacy_data(self)
+        result = migrate_legacy_data(self)
+        from .event_history import seed_history
+        with self.connect(write=True) as conn:
+            seed_history(conn)
+        return result
 
     def maintain(self, **options):
         with closing(sqlite3.connect(self.path, timeout=15)) as conn:

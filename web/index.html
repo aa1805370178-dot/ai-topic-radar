@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark">
   <title>热点雷达 · 多平台长期流量分析</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/assets/styles.css?v=6">
-  <script type="module" src="/assets/app.js?v=6"></script>
+  <link rel="stylesheet" href="/assets/styles.css?v=13">
+  <script type="module" src="/assets/app.js?v=13"></script>
 </head>
 <body>
   <header class="topbar">
@@ -21,6 +21,8 @@
     </div>
     <div id="platform-status" class="platform-status" aria-label="平台认证"></div>
     <div class="topbar-actions">
+      <button id="site-open" class="button" type="button">话题排名</button>
+      <button id="rankings-open" class="button" type="button">作品排名</button>
       <button id="runs-open" class="button subtle" type="button">采集日志</button>
       <button id="sample-all" class="button primary" type="button">立即全量采样</button>
     </div>
@@ -49,7 +51,8 @@
           <div id="section-tabs" class="segmented" role="group" aria-label="分区榜平台"></div>
           <span id="section-status" role="status"></span>
         </div>
-        <div id="section-sources"></div>
+        <div id="section-sources" aria-label="各榜检查周期和快照时间"></div>
+        <p id="section-frequency" class="section-note"></p>
         <div class="panel-head board-mode">
           <div class="segmented" id="board-mode" role="group" aria-label="榜单分析方式">
             <button aria-pressed="true" data-view="categories">分区占比</button>
@@ -63,6 +66,7 @@
             <h2>近 24 小时上榜记录</h2>
             <select id="sample-source" aria-label="选择平台和榜单"></select>
           </div>
+          <dl id="sample-timing" class="sample-timing" hidden></dl>
           <p class="section-note" role="status" id="sample-status"></p>
           <div id="sample-list"></div>
           <button id="sample-more" type="button" class="button small" hidden>加载更多</button>
@@ -119,10 +123,39 @@
         </section>
 
         <section id="kpis" class="kpis" aria-label="话题核心指标"></section>
-        <section class="topic-boards" aria-labelledby="topic-boards-heading">
+        <section id="site-ranks" class="topic-heat" tabindex="-1" aria-labelledby="site-heading">
           <div class="panel-head">
-            <h2 id="topic-boards-heading">关键词上榜记录</h2>
-            <span class="muted">近 24 小时 · 各榜单独计名次</span>
+            <h2 id="site-heading">全站话题排名 · 样本估算</h2>
+            <button id="site-refresh" class="button subtle small" type="button">更新估算</button>
+          </div>
+          <aside id="hourly-review" aria-label="B站小时研判" hidden></aside>
+          <p class="section-note" id="site-note"></p>
+          <div id="site-results" aria-live="polite"></div>
+          <details id="site-details">
+            <summary>查看参照话题、命中内容和算法</summary>
+            <div id="site-proof"></div>
+          </details>
+        </section>
+        <section class="topic-heat" aria-labelledby="heat-heading">
+          <div class="panel-head">
+            <h2 id="heat-heading">追踪作品热度 · 平台对比</h2>
+            <span id="heat-scope" class="muted"></span>
+          </div>
+          <div id="heat-rankings"></div>
+          <p class="section-note">话题热度综合相关作品的互动增量、播放增量和上榜表现，按有数据的平台等权平均。平台排名按时段内热度指数之和计算，采样不足会影响名次。</p>
+        </section>
+        <section id="rankings" class="topic-boards" tabindex="-1" aria-labelledby="topic-boards-heading">
+          <div class="panel-head">
+            <h2 id="topic-boards-heading">作品排名与热搜词</h2>
+            <button type="button" class="button subtle small" id="refresh-ranks">刷新榜单</button>
+          </div>
+          <div id="bili-position-note" hidden>
+            <p><a href="https://www.bilibili.com/v/popular/rank/all/" target="_blank" rel="noopener noreferrer">B站全站排行榜</a>显示视频名次。
+              <a href="https://www.bilibili.com/v/popular/" target="_blank" rel="noopener noreferrer">综合热门</a>只显示雷达读取的前 40 条中的位置。两处各取匹配关键词、排在最前的视频，可能是不同作品。</p>
+            <details id="bili-comparison">
+              <summary>查看 B站近 24 小时采样对照</summary>
+              <div id="bili-history"></div>
+            </details>
           </div>
           <div id="topic-boards"></div>
           <p id="board-coverage" class="section-note"></p>
@@ -157,7 +190,7 @@
                 <option value="delta_comments">评论增量</option>
                 <option value="delta_views">播放增量</option>
                 <option value="delta_likes">点赞增量</option>
-                <option value="board_rank">分榜最佳名次</option>
+                <option value="board_rank">作品排名与列表位置</option>
               </select>
               <label class="sr-only" for="granularity">粒度</label>
               <select id="granularity">

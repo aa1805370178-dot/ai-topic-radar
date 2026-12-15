@@ -1,8 +1,10 @@
 # 热点雷达 · DeepSeek Harness
 
+用 `radar_platform_trends(platform="B站", topic_id=1, sort_by="heat")` 按任务查询。取返回的 event_id 调用 `radar_event_history`，读取事件分裂、合并、复现和每轮成员。可用 `at` 指定历史截止时间。DSH 通过 tools 和 skills 同时注册工具与技能。
+
 > **合规提示**　通过插件触发采样时，仅使用个人合法授权的凭证进行低频测试，遵守目标平台《用户服务协议》、`robots.txt` 和适用法律。[完整免责声明](../../DISCLAIMER.md)
 
-原生 DSH 插件，用于查询本地雷达的流量摘要、平台曲线、采样队列和认证覆盖，也可写入外部观测。需要 Node.js 22.5+、DSH 0.2.0-rc.2+ 和已安装的 热点雷达。
+原生 DSH 插件，用于查询本地雷达的流量摘要、平台曲线、采样队列和认证覆盖，也可写入外部观测。需要 Node.js 24.22.3 至 24.x 或 26.13.1 及以上、DSH 0.3.0-rc.1 起和已安装的热点雷达。
 
 **① 多平台采集 → ② 本地零成本语义清洗聚类 + 8 项算法动力学指标 → ③ 通用 Agent 接入分析**
 
@@ -19,11 +21,12 @@
 在雷达项目根目录运行以下命令。
 
 ```bash
-dsh plugin --profile web add "$PWD/plugins/dsh-ai-topic-radar"
+python package_agent_plugin.py
+dsh plugin --profile web add "$PWD/dist/agent-plugin/plugins/dsh-ai-topic-radar"
 dsh --profile web
 ```
 
-PowerShell 可用 `dsh plugin --profile web add (Resolve-Path '.\plugins\dsh-ai-topic-radar').Path`。如果你使用其他 profile，请把 `web` 改成对应的名称。
+PowerShell 可用 `dsh plugin --profile web add (Resolve-Path '.\dist\agent-plugin\plugins\dsh-ai-topic-radar').Path`。如果你使用其他 profile，请把 `web` 改成对应的名称。
 
 启动本机仪表盘后，可在 DSH 询问「先读近 24 小时的话题摘要和子话题，找出一个有代表作支撑的创作机会，附原始链接并说明平台覆盖」。插件通过 `/ping` 检查服务，默认调用 `http://127.0.0.1:8765`。
 

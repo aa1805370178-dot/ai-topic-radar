@@ -1,8 +1,23 @@
 import { spawn } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 export const name = 'dsh-ai-topic-radar'
-export const inject = ['tools']
+export const inject = ['tools', 'skills']
+
+function registerSkill(ctx) {
+  const bundled = new URL('../skills/ai-topic-radar/SKILL.md', import.meta.url)
+  const source = existsSync(bundled) ? bundled : new URL('../../../skills/ai-topic-radar/SKILL.md', import.meta.url)
+  const path = fileURLToPath(source)
+  const raw = readFileSync(path, 'utf8').replaceAll('\r\n', '\n')
+  const parts = /^---\n([\s\S]+?)\n---\n([\s\S]+)$/.exec(raw)
+  const description = parts?.[1].match(/^description: (.+)$/m)?.[1]
+  if (!description) throw new Error('Invalid Topic Radar skill metadata')
+  ctx.skills.register({ name: 'ai-topic-radar', description, content: parts[2].trim(),
+    source: 'bundled', provider: name, path,
+    resourceBase: { kind: 'directory', path: fileURLToPath(new URL('.', source)) } })
+}
 
 const periods = ['24h', '7d', '30d', 'all']
 const platforms = ['B站', '微博', '抖音', '小红书']
@@ -149,8 +164,29 @@ function topicPath(id) {
   return `/api/topics/${id}`
 }
 
+// DSH 0.3 only accepts a subset of JSON Schema. Keep omitted constraints at execution time.
+function dshSchema(schema) {
+  const { minimum, maximum, minItems, maxItems, minLength, maxLength, anyOf, properties, items, ...result } = schema
+  if (properties) result.properties = Object.fromEntries(Object.entries(properties).map(([k, v]) => [k, dshSchema(v)]))
+  if (items) result.items = dshSchema(items)
+  return result
+}
+
+function withinLimits(schema, value) {
+  if (value == null) return false
+  if (schema.anyOf && !schema.anyOf.some(choice => withinLimits(choice, value))) return false
+  if (schema.required?.some(k => value[k] == null)) return false
+  if (schema.properties && !Object.entries(schema.properties).every(([k, v]) =>
+    value[k] === undefined || withinLimits(v, value[k]))) return false
+  if (schema.items && (!Array.isArray(value) || !value.every(item => withinLimits(schema.items, item)))) return false
+  const length = typeof value === 'string' ? [...value].length : value.length
+  return !(value < schema.minimum || value > schema.maximum || length < schema.minItems ||
+    length > schema.maxItems || length < schema.minLength || length > schema.maxLength)
+}
+
 export function apply(ctx, rawConfig = {}) {
   const config = configOf(rawConfig ?? {})
+  registerSkill(ctx)
   const request = localClient(config)
   const period = { ...options(periods), default: config.defaultRange }
   const output = {
@@ -161,20 +197,41 @@ export function apply(ctx, rawConfig = {}) {
     ],
   }
   function register(name, description, properties, required, handler, schema = {}) {
+    const input = { type: 'object', additionalProperties: false, properties, required, ...schema }
     ctx.tools.register({
-      name, description, parameters: { type: 'object', additionalProperties: false, properties, required, ...schema },
+      name, description, parameters: dshSchema(input),
       output,
       timeoutMs: Math.ceil(config.startSeconds * 1000) + 35000,
-      execute: async (args, exec) => handler(args ?? {}, exec?.signal),
+      execute: async (args, exec) => {
+        if (args?.topic_id != null) topicPath(args.topic_id)
+        if (args?.cluster_id != null && (!Number.isSafeInteger(args.cluster_id) || args.cluster_id < 1))
+          throw new Error('Invalid cluster_id.')
+        if (!withinLimits(input, args ?? {})) throw new Error('Invalid arguments for ' + name)
+        return handler(args ?? {}, exec?.signal)
+      },
     })
   }
   for (const name of ['radar_traffic_summary', 'radar_agent_summary']) {
-    register(name, '读取话题的八项动力学、分平台对比和四层简报，含群体共振前五及单作驱动警示。',
+    register(name, '读取话题的八项动力学、分平台对比和四层简报，含群体共振前五及单作驱动警示。24h 的 site_ranks 提供关键词话题估算名次，须说明覆盖。',
       { topic_id: topicId, period, top_works: { type: 'integer', minimum: 0, maximum: 50, default: 5 } }, [],
       (args, signal) => request('/api/agent/summary', { signal,
         query: { topic_id: args.topic_id, range: args.period ?? config.defaultRange, top_works: args.top_works ?? 5 } }))
   }
 
+  register('radar_platform_trends', '传 topic_id 查事件，same_works 按最近三轮同作对比，B站看播放时速，其他看互动时速。revisit_rate 按最新时速排，accelerating_authors 按加速作者数排，rate_gain 按时速变化排。title_focus 仅统计标题词命中子集。follow_up 单列整点后下一轮回访，slower 单列慢回访。', {
+    platform: options(platforms), topic_id: topicId,
+    sort_by: options(['heat','velocity','acceleration','breadth','diffusion','concentration','novelty','persistence','saturation','accelerating_authors','rate_gain','revisit_rate']),
+    hours: { type: 'integer', minimum: 1, maximum: 12, default: 3 },
+    limit: { type: 'integer', minimum: 1, maximum: 10, default: 5 },
+  }, ['platform'], (args, signal) => request('/api/agent/platform-trends', { signal, query: {
+    platform: args.platform, topic_id: args.topic_id, hours: args.hours ?? 3, limit: args.limit ?? 5, sort_by: args.sort_by ?? 'heat',
+  } }))
+  register('radar_event_history', '查看事件成员、分裂合并关系和预测复盘。at 为截至 Unix 秒。', {
+    topic_id: topicId, event_id: topicId, at: { type: 'integer', minimum: 0 },
+    limit: { type: 'integer', minimum: 1, maximum: 100 },
+    member_limit: { type: 'integer', minimum: 0, maximum: 100 },
+    offset: { type: 'integer', minimum: 0, maximum: 2147483647 },
+  }, ['topic_id'], ({ topic_id, ...query }, signal) => request(`${topicPath(topic_id)}/events`, { signal, query }))
   register('radar_topic_curves', 'Read a topic’s measured time series. Timestamps are Unix seconds.',
     { topic_id: topicId, period, granularity: options(['raw', 'hour', 'day']), metric: options(metrics),
       platforms: platformList }, ['topic_id'],
@@ -232,7 +289,7 @@ export function apply(ctx, rawConfig = {}) {
           offset: args.offset ?? 0 } })
     })
 
-  register('radar_work_history', '读取单作品的累计采样、逐采样增量和小时增量。时间戳为 Unix 秒。',
+  register('radar_work_history', '读取单作品的累计采样、逐采样增量和小时增量。B站追踪点不足时返回近24小时独立榜单序列 source=board。时间戳为 Unix 秒。',
     { platform: options(platforms), work_id: { type: 'string', minLength: 1 }, range: drillRange },
     ['platform', 'work_id'], (args, signal) => {
       const id = args.work_id

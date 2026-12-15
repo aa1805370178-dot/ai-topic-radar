@@ -11,11 +11,12 @@ MCP_CONFIGS = {".mcp.json", "mcp_config.json"}
 FILES = (".mcp.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
          "plugin.json", "mcp_config.json", "skills/ai-topic-radar/SKILL.md",
          "plugins/dsh-ai-topic-radar/icon.svg", "plugins/dsh-ai-topic-radar/README.md",
-         "docs/AGENT_SETUP.md", "docs/CREDENTIALS.md", "docs/MODELS.md", "README.md", "LICENSE", "DISCLAIMER.md",
+         "docs/AGENT_SETUP.md", "docs/CREDENTIALS.md", "docs/MODELS.md", "docs/SAMPLING.md", "docs/RANKING.md", "README.md", "LICENSE", "DISCLAIMER.md",
          "plugins/dsh-ai-topic-radar/lib/index.js", "plugins/dsh-ai-topic-radar/package.json",
          "plugins/dsh-ai-topic-radar/locale/en.json", "plugins/dsh-ai-topic-radar/locale/zh.json",
          "plugins/dsh-ai-topic-radar/cordis.patch.yml", "plugins/dsh-ai-topic-radar/LICENSE")
-EXTRAS = ("codex.toml", "安装DSH.cmd", "快速接入.txt")
+DSH_SKILL = "plugins/dsh-ai-topic-radar/skills/ai-topic-radar/SKILL.md"
+EXTRAS = ("codex.toml", "安装DSH.cmd", "快速接入.txt", DSH_SKILL)
 
 
 def package(destination=None):
@@ -49,6 +50,8 @@ def package(destination=None):
             target.write_text(patch.replace('startCwd: ""', f'startCwd: {quoted(ROOT)}'), encoding="utf-8")
         else:
             copyfile(ROOT / name, target)
+    (destination / DSH_SKILL).parent.mkdir(parents=True, exist_ok=True)
+    copyfile(ROOT / "skills/ai-topic-radar/SKILL.md", destination / DSH_SKILL)
     (destination / marketplace).parent.mkdir(parents=True, exist_ok=True)
     (destination / marketplace).write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
     (destination / "codex.toml").write_text(
@@ -69,13 +72,36 @@ def package(destination=None):
     return destination
 
 
+def antigravity(folder):
+    """Antigravity has a separate manifest and a hard limit on prefixed tool names."""
+    target = folder.parent / "agy-plugin"
+    files = ("plugin.json", "skills/ai-topic-radar/SKILL.md", "plugins/dsh-ai-topic-radar/icon.svg",
+             "LICENSE", "mcp_config.json")
+    if target.is_symlink() or any(p.is_symlink() or (p.is_file() and p.relative_to(target).as_posix() not in files)
+                                  for p in target.rglob("*")):
+        raise SystemExit("dist/agy-plugin contains unexpected files. Use a clean destination.")
+    for name in files:
+        dest = target / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if name == "mcp_config.json":
+            config = json.loads((folder / name).read_text(encoding="utf-8"))
+            servers = config["mcpServers"]
+            servers["local"] = servers.pop("ai-topic-radar")
+            dest.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        else:
+            copyfile(folder / name, dest)
+    return target
+
+
 if __name__ == "__main__":
     folder = package()
+    antigravity(folder)
     with ZipFile(folder.parent / "热点雷达-Agent本机配置.zip", "w", ZIP_DEFLATED) as archive:
         for name in (*FILES, *EXTRAS, ".agents/plugins/marketplace.json"):
             archive.write(folder / name, "agent-plugin/" + name)
     # The standalone DSH plugin calls a running dashboard, with no machine-specific paths.
     with ZipFile(folder.parent / "热点雷达-DSH插件.zip", "w", ZIP_DEFLATED) as archive:
+        archive.write(folder / DSH_SKILL, DSH_SKILL.removeprefix("plugins/"))
         for name in FILES:
             if name.startswith("plugins/dsh-ai-topic-radar/"):
                 archive.write(ROOT / name, name.removeprefix("plugins/"))

@@ -236,6 +236,14 @@ def range_start(period, width, now):
 def work_history(conn, platform, work_id, period=None, now=None):
     work = conn.execute("""SELECT platform,work_id,title,url,author,published FROM tracked_works
         WHERE platform=? AND work_id=?""", (platform, work_id)).fetchone()
+    if platform == "B站" and period is not None:
+        now = now_ts() if now is None else now
+        if not conn.execute("""SELECT 1 FROM work_metrics WHERE platform=? AND work_id=?
+                AND ts BETWEEN ? AND ? LIMIT 1 OFFSET 1""", (platform, work_id, range_start(period, HOUR, now), now)).fetchone():
+            from .trend_evidence import chart_history
+            board = chart_history(conn, work_id, period, now)
+            if board and (work is None or len(board["points"]) >= 2):
+                return board
     if work is None:
         if conn.execute("SELECT 1 FROM work_metrics WHERE platform=? AND work_id=? LIMIT 1",
                         (platform, work_id)).fetchone() is None:
@@ -260,7 +268,7 @@ def work_history(conn, platform, work_id, period=None, now=None):
     hourly_deltas = bucket_deltas(points, HOUR, lower, now + 1, max_gap, include_zero=True)
     if "url" in metadata:
         metadata["url"] = safe_url(metadata["url"])
-    return {"work": metadata, "range": period, "bucket_seconds": HOUR,
+    return {"work": metadata, "source": "tracked", "range": period, "bucket_seconds": HOUR,
             "points": [point | {"deltas": dict(raw_deltas.get(point["ts"], {}))}
                        for point in points if point["ts"] >= lower],
             "hourly_deltas": [{"ts": ts, **{f"delta_{key}": value for key, value in values.items()}}
@@ -300,7 +308,7 @@ def curves(conn, topic, period, granularity, metric, platforms, now=None):
                     peaks.append(dict(point, platform=name, board=board["board"]))
         return {"range": period, "granularity": granularity, "bucket_seconds": width, "metric": metric,
                 "series": series, "peaks": peaks, "board_series": report["boards"],
-                "method": "按 board_series 分榜读取。多榜命中时平台汇总曲线留空。每点为该时段命中词条的最佳名次。"}
+                "method": "按 board_series 中的平台和榜名分别读取。多榜命中时平台汇总曲线留空。每点为该时段命中词条的最佳名次。"}
     current = bucket_at(now, width)
     elapsed = now - current
     if granularity != "raw":
@@ -383,6 +391,36 @@ def lifecycle_fields(metrics):
         "lifecycle_stage", "lifecycle_label", "lifecycle_reason")}}
 
 
+def topic_heat(series, platforms, end):
+    """Use the same completed hourly indices as the topic curve. Missing values remain unknown."""
+    def window(hours):
+        start = end - hours * HOUR
+        values = {name: [] for name in platforms}
+        for row in series:
+            if (start <= row["bucket_ts"] < end and row["platform"] in values
+                    and row["normalized_index"] is not None and measurable_index(row)):
+                values[row["platform"]].append(row["normalized_index"])
+        rows = []
+        means = []
+        for name, points in values.items():
+            if points:
+                means.append(sum(points) / len(points))
+            rows.append({"platform": name, "observed_hours": len(points),
+                         "score": round(sum(points), 2) if points else None, "rank": None})
+        rows.sort(key=lambda row: (row["score"] is None, -(row["score"] or 0)))
+        for i, row in enumerate(rows):
+            if row["score"] is not None:
+                row["rank"] = rows[i-1]["rank"] if i and row["score"] == rows[i-1]["score"] else i+1
+        return {"start": start, "end": end, "hours": hours, "platforms": rows,
+                "observed_platforms": len(means),
+                "index": round(sum(means) / len(means), 2) if means else None}
+
+    return {"current": window(1), "day": window(24),
+            "method": "话题热度按平台分别计算有数据小时的平均指数，再对有效平台等权平均。"
+                      "平台按窗口内小时指数之和排名。缺采样不补零，当前取上一个完整小时。"
+                      "仅比较该话题在已追踪平台的热度，单条作品的榜位另列。"}
+
+
 def topic_summary(conn, topic, now, *, include_metrics=True):
     end = bucket_at(now, HOUR)
     lower = end - DAY
@@ -410,7 +448,8 @@ def topic_summary(conn, topic, now, *, include_metrics=True):
     summary = {"tracked_works": tracked, "delta_engagement": round(delta, 2), "window_end": end,
                "trend_percent": round((delta/prior-1)*100, 1) if prior else None,
                "leading_platform": index.most_common(1)[0][0] if sum(index.values()) else None,
-               "board_best_rank": hits[0]["best_rank"] if len(hits) == 1 else None,
+               "board_best_rank": hits[0]["best_rank"] if len(hits) == 1 and hits[0]["position_kind"] == "rank" else None,
+               "topic_heat": topic_heat(series, topic["platforms"], end),
                "board_report": report, "active_authors": authors,
                "trend": [{"ts": ts, "value": round(trend[ts], 2)}
                          for ts in range(bucket_at(now, DAY)-6*DAY, bucket_at(now, DAY)+DAY, DAY)]}
@@ -516,6 +555,7 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
     width = WIDTHS[granularity]
     lower, last = range_start(period, width, now), bucket_at(now, width)
     if period == "24h":
+        from .site_ranks import site_ranks
         last -= HOUR  # Match the dashboard’s 24 completed hourly buckets.
     platforms = topic["platforms"]
     report = board_report(conn, topic, max(0, now-RANGES[period]) if RANGES[period] else 0, now)
@@ -561,7 +601,7 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
             "normalized_index": round(index_sums[platform] / len(measured), 3) if measured else None,
             "tracked_works": tracked[platform], "active_authors": len(counts),
             "top_author_share": round(max(counts.values()) / counts.total(), 4) if counts else None,
-            "board_best_rank": hits[0]["best_rank"] if len(hits) == 1 else None,
+            "board_best_rank": hits[0]["best_rank"] if len(hits) == 1 and hits[0]["position_kind"] == "rank" else None,
             "board_max_heat": hits[0]["max_heat"] if len(hits) == 1 else None,
         }
     peak = max(((point["value"], point["ts"], platform) for platform, points in series.items()
@@ -576,6 +616,8 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
         semantic = lifecycle_fields(clusters["metrics"]) | {"semantic_clusters": clusters, "decision_brief": brief}
     return {"topic_id": topic["id"], "name": topic["name"], "status": topic["status"],
             "bucket_start": lower, "bucket_end": min(now, last + width), "current_bucket_partial": last < now < last + width,
+            **({"site_ranks": site_ranks(conn, topic, now), "topic_heat": topic_heat([row for rows in rows_by_platform.values() for row in rows],
+                                         platforms, last + width)} if period == "24h" else {}),
             "board_report": report, "index_method": "领先平台按有观测时间桶的指数之和，受采样覆盖影响。24h 取最近 24 个完整小时，其他窗口首桶向下对齐，末桶可能未结束。"
                 "指数为相对强度，不能视作平台流量。榜单数据只按同平台同榜比较，各榜明细见 board_report。",
             "trend_phase": trend_phase(combined, last, width),
@@ -598,10 +640,23 @@ def agent_digest(period, topics, warnings):
     for topic in topics:
         lines.append(f"\n## {markdown_text(topic['name'])}")
         lines.append(f"- 阶段：{PHASE_LABELS[topic['trend_phase']]} · 领先平台：{topic['leading_platform'] or '暂无'}")
+        estimates = topic.get("site_ranks")
+        if estimates:
+            for current, day in zip(estimates["current"], estimates["day"]):
+                def position(row):
+                    def number(estimate):
+                        return f"第 {estimate['rank']}/{estimate['candidate_count']}" if estimate["rank"] else "暂无估算"
+                    return (f"参照降权{number(row)}、话题折算{number(row['projection'])}"
+                            f"（命中 {row['matched_count']}/{row['sample_count']}）")
+                lines.append(f"- {current['platform']} · 话题样本估算 · 当前{position(current)} · 近24小时{position(day)}"
+                             f"（纳入平台最少覆盖 {day['hours']} 小时）")
         for board in topic.get("board_report", {}).get("boards", []):
             if board["matched_count"]:
-                lines.append(f"- {board['platform']} · {markdown_text(board['board'])} · 命中 {board['matched_count']} 条"
-                             f" · 最佳第 {board['best_rank']} 名（{board['best_count']} 条达到）"
+                feed = board["position_kind"] == "list_position"
+                label = "综合热门" if feed else markdown_text(board["board"])
+                position = f"列表最靠前第 {board['best_rank']} 条" if feed else f"最佳第 {board['best_rank']} 名"
+                lines.append(f"- {board['platform']} · {label} · 命中 {board['matched_count']} 条"
+                             f" · {position}（{board['best_count']} 条达到）"
                              f" · 末次快照命中 {board['latest_count']} 条" + (" · 已过期" if board["stale"] else ""))
         if topic["peak_timestamp"] is not None:
             stamp = datetime.fromtimestamp(topic["peak_timestamp"], timezone.utc).strftime("%m-%d %H:%M UTC")

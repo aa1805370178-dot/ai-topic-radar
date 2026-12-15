@@ -80,7 +80,7 @@ class GateTests(unittest.TestCase):
         self.assertGreater(cluster["cohesion_score"], .96)
         self.assertEqual(cohesive_groups(np.eye(4), labels, labels, works, 4), [])
         self.assertEqual(cohesive_groups(vectors, labels, labels,
-                                         [work | {"author": "甲"} for work in works], 4), [])
+                                         [work | {"author": "甲"} for work in works], 4)[0]["unique_authors"], 1)
         self.assertEqual(cohesive_groups(vectors, labels, labels,
                                          [work | {"author": "***"} for work in works], 4), [])
 
@@ -263,6 +263,64 @@ class PipelineTests(unittest.TestCase):
             saved = conn.execute("SELECT metrics_json FROM discovered_clusters WHERE cluster_id=?",
                                  (novel["cluster_id"],)).fetchone()[0]
             self.assertEqual(json.loads(saved)["window_end"], now + HOUR)
+
+    def test_event_split_merge_revival_and_frozen_members(self):
+        from tracker.event_history import history
+        d = self.data
+        def run(hour, label):
+            labels = np.array(label)
+            with patch.object(d.engine, "_labels", return_value=(labels, labels, "fixture", None)):
+                d.engine.run(d.topic_id, now=d.now + hour*HOUR)
+
+        run(0, [0]*10)
+        d.db.initialize()
+        with d.db.connect() as conn:
+            first, = history(conn, d.topic_id)["snapshots"]
+        cid = first["event_id"]
+        self.assertEqual(first["member_count"], 10)
+        run(1, [1]*5+[2]*5)
+        run(2, [0]*10)
+        run(3, [-1]*10)
+        run(4, [0]*10)
+        with d.db.connect() as conn:
+            result = history(conn, d.topic_id, cid)
+            frozen = history(conn, d.topic_id, cid, at=d.now)
+            self.assertEqual(frozen["snapshots"], [first])
+            self.assertFalse(frozen["links"])
+            self.assertEqual([s["member_count"] for s in result["snapshots"]], [10, 10, 5, 10])
+            self.assertEqual(result["snapshots"][0]["state"], "revive")
+            for kind in ("split", "merge"):
+                self.assertEqual(sum(link["kind"] == kind for link in result["links"]), 2)
+            self.assertEqual(history(conn, d.topic_id, cid, at=d.now-1)["snapshots"], [])
+
+    def test_recover_only_recent_noise_with_a_distinct_surviving_core(self):
+        from tracker.clustering import recover_noise
+        d = self.data
+        d.engine.run(d.topic_id, now=d.now)
+        with d.db.connect() as conn:
+            works = [dict(r) for r in conn.execute("SELECT * FROM tracked_works ORDER BY work_id")]
+            vectors = Dataset.encode(None, [w["title"] for w in works])
+            fine = np.array([0]*4+[-1]+[1]*4+[-1])
+            groups = cohesive_groups(vectors, fine, fine, works, 4)
+            # The last work changed direction. Its previous assignment must not override this.
+            vectors[-1] = vectors[0]
+            def sizes(age):
+                return [g["work_count"] for g in recover_noise(conn, d.topic_id, CPU_MODEL,
+                        d.now+age*HOUR, vectors, fine, fine, works, groups, 4)]
+            self.assertEqual(sizes(1), [5, 4])
+            self.assertEqual(sizes(7), [4, 4])
+
+    def test_event_forecast_cannot_see_beyond_cutoff(self):
+        from tracker.event_history import history
+        d = self.data
+        d.engine.run(d.topic_id, now=d.now-3*HOUR)
+        d.engine.run(d.topic_id, now=d.now)
+        with d.db.connect() as conn:
+            cid = history(conn, d.topic_id)["snapshots"][0]["event_id"]
+            self.assertFalse(history(conn, d.topic_id, cid, at=d.now-1)["forecast_review"])
+            review, = history(conn, d.topic_id, cid)["forecast_review"]
+            self.assertGreater(review["absolute_error"], 0)
+            self.assertEqual(review["forecast"]["end"], d.now)
 
     def test_embedding_cache_refreshes_only_changed_documents(self):
         db, topic_id, now = self.data.db, self.data.topic_id, self.data.now

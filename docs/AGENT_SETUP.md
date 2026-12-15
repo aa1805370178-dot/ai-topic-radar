@@ -1,5 +1,7 @@
 # 面向 Agent 的接入指南
 
+用 `radar_platform_trends(platform="B站", topic_id=1, sort_by="heat")` 按任务查询。取返回的 event_id 调用 `radar_event_history`，读取事件分裂、合并、复现和每轮成员。可用 `at` 指定历史截止时间。DSH 通过 tools 和 skills 同时注册工具与技能。
+
 先按项目首页安装 L1 基础看板。L2 可直接在面板调用已安装并登录的 CLI，L3 可将雷达工具和技能添加到 Agent 工作区。下面的 `C:/tools/ai-topic-radar` 与 `/home/you/ai-topic-radar` 是示例绝对路径，请替换为实际项目位置。Windows 使用 `.venv/Scripts/python.exe`，macOS / Linux 使用 `.venv/bin/python`。
 
 MCP Server 通过 stdio 访问本地 SQLite，可独立运行。原生 DSH 插件通过本地 HTTP 面板访问同一数据。两种接入方式都使用本机面板配置凭证。[手动获取凭证](CREDENTIALS.md)
@@ -18,7 +20,10 @@ Windows 安装后打开桌面的「热点雷达插件」。源码版运行 `pyth
 
 | 要回答的问题 | 工具与核对方式 |
 | --- | --- |
+| 话题整体热度 | 查 24 小时摘要的 `topic_heat.current` 和 `topic_heat.day`。index 是各平台有效小时均值的等权平均，platforms 按时段累计指数排名。比较时说明实际观测小时数。单条作品的当前排名和最高排名见 `board_report` 中的 `current_leader` 和 `peak_leader`，两者可能是不同作品。 |
 | 昨天谁登顶 | 用 `radar_topic_boards(topic_id=1, period="24h")` 查滚动 24 小时。需要自然日时另取覆盖该日的窗口和带时间的榜单原始点。按 platform 和 board 分开写，按 best_at 报时间。has_more 时调 offset 翻页，每榜独立计数。 |
+| 关键词话题在全站排第几 | `radar_agent_summary(topic_id=..., period="24h")` 中的 `topics[].site_ranks.current/day` 分列综合和各平台。rank 是参照降权，projection.rank 是话题折算，分别配套自己的 candidate_count、reason。给出 matched_count、sample_count、coverage 和两种名次差。B站主行为榜单视频，uploads 是新投稿独立对照，其余平台为公开热词。全站准确率未知。无名次时说明原因，不用作品榜位补缺。跨平台覆盖或 basis 不同时不要分析升降。 |
+| B站热门与全站榜如何区分 | `position_kind=list_position` 是综合热门列表中的第几条，原始 board 名保留为「热门榜」，不计为排行榜第一。对比时先核对视频链接和采样时间。 |
 | 此刻是否还在榜 | 先看 latest_ts 和 stale，再看 latest_rank。末次未见、部分榜单截取和平台缺采样都不能推断真实跌出。 |
 | 如何核对某一条榜单 | 先用 `radar_chart_samples(platform="B站")` 查看 boards，再指定同一平台和榜名，例如 `board="分区榜·游戏"`。按 has_more 和 offset 翻页。distinct_count 是 24 小时累计去重数。latest_count 是末次观测数。微博镜像用读取时间，榜单可能长时间未更新。 |
 | 哪个分区更热 | `radar_section_rankings` 是各有效平台样本内的榜位加权占比。核对 sources、inferred_count、unclassified_count、platform_shares_pct 和 examples_truncated。总榜分数受可用平台变化影响。 |
@@ -119,8 +124,8 @@ codex plugin add ai-topic-radar@ai-topic-radar-local
 
 ```bash
 python package_agent_plugin.py
-agy plugin validate ./dist/agent-plugin
-agy plugin install ./dist/agent-plugin
+agy plugin validate ./dist/agy-plugin --strict
+agy plugin install ./dist/agy-plugin
 agy plugin list
 ```
 
@@ -158,16 +163,18 @@ codebuddy --mcp-config .mcp.json
 
 ### 原生雷达插件
 
-使用 Node.js 22.5+ 和 DSH 0.2.0-rc.2+。把插件添加到你实际使用的 profile，下面使用 `web`。
+使用 Node.js 24.22.3 至 24.x 或 26.13.1 及以上，DSH 0.3.0-rc.1 起。把插件添加到你实际使用的 profile，下面使用 `web`。
 
 ```powershell
-$radarPlugin = (Resolve-Path '.\plugins\dsh-ai-topic-radar').Path
+python package_agent_plugin.py
+$radarPlugin = (Resolve-Path '.\dist\agent-plugin\plugins\dsh-ai-topic-radar').Path
 dsh plugin --profile web add "$radarPlugin"
 dsh --profile web
 ```
 
 ```bash
-dsh plugin --profile web add "$PWD/plugins/dsh-ai-topic-radar"
+python package_agent_plugin.py
+dsh plugin --profile web add "$PWD/dist/agent-plugin/plugins/dsh-ai-topic-radar"
 dsh --profile web
 ```
 

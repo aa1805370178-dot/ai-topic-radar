@@ -130,7 +130,7 @@ def cohesive_groups(vectors, fine, coarse, works, min_cluster_size):
     for label in sorted(set(fine) - {-1}):
         indices = np.flatnonzero(fine == label)
         authors = Counter(key for i in indices if (key := author_key(works[i])))
-        if len(indices) < min_cluster_size or len(authors) < 2:
+        if len(indices) < min_cluster_size or not authors:
             continue
         subset = vectors[indices]
         centroid = unit_vectors(subset.mean(axis=0))
@@ -145,6 +145,39 @@ def cohesive_groups(vectors, fine, coarse, works, min_cluster_size):
                        "cohesion_score": mean, "medoid": medoid, "macro": macro,
                        "unique_authors": len(authors), "work_count": len(indices)})
     return groups
+
+
+def recover_noise(conn, topic_id, model_name, now, vectors, fine, coarse, works, groups, minimum):
+    """Return only unassigned prior members to a surviving, independently detected core."""
+    import numpy as np
+    from .event_history import align
+
+    if not groups or not np.any(fine == -1):
+        return groups
+    prior = {(p, k): cid for p, k, cid in conn.execute("""SELECT m.platform,m.work_id,m.cluster_id
+        FROM cluster_members m JOIN discovered_clusters c USING(cluster_id,topic_id)
+        WHERE m.topic_id=? AND c.model_name=? AND c.status='active' AND m.similarity>=.8
+        AND m.updated_at BETWEEN ? AND ?""", (topic_id, model_name, now-6*HOUR, now))}
+    if not prior:
+        return groups
+    keys = [(w["platform"], w["work_id"]) for w in works]
+    for group in groups:
+        group["keys"] = [keys[i] for i in group["indices"]]
+    matches, _ = align(conn, topic_id, groups, model_name, now)
+    cores = {cid: i for i, cid in matches.items()
+             if sum(prior.get(k) == cid for k in groups[i]["keys"]) >= 2}
+    candidates = [i for i in np.flatnonzero(fine == -1) if prior.get(keys[i]) in cores]
+    if not candidates:
+        return groups
+    similarities = vectors[candidates] @ np.stack([g["centroid"] for g in groups]).T
+    labels = fine.copy()
+    for i, row in zip(candidates, similarities):
+        target = cores[prior[keys[i]]]
+        if row[target] >= .8 and row[target] == row.max() and np.count_nonzero(row == row.max()) == 1:
+            labels[i] = groups[target]["label"]
+    if np.array_equal(labels, fine):
+        return groups
+    return cohesive_groups(vectors, labels, coarse, works, minimum)
 
 
 def align_centroids(groups, existing, threshold=0.80):
@@ -446,6 +479,9 @@ class ZeroCostTopicEngine:
             cached = len(recent) - computed
             fine, coarse, engine, model = self._labels(vectors)
             groups = cohesive_groups(vectors, fine, coarse, recent, self.min_cluster_size)
+            with self.db.connect() as conn:
+                groups = recover_noise(conn, topic["id"], model_name, now, vectors, fine, coarse, recent,
+                                       groups, self.min_cluster_size)
             # Keep sparse corpora usable even when no term occurs in two documents.
             self._keywords([row["doc_text"] for row in records], vectors, groups, model)
             if model is not None:
@@ -486,7 +522,8 @@ class ZeroCostTopicEngine:
     def _save(self, conn, topic_id, groups, keys, histories, model_name, engine, lower, window_hours, guidance, now):
         existing = {row["cluster_id"]: row for row in conn.execute("""SELECT * FROM discovered_clusters
             WHERE topic_id=? AND model_name=? AND status='active'""", (topic_id, model_name))}
-        matches = align_centroids(groups, existing.values())
+        from .event_history import align, save_history
+        matches, edges = align(conn, topic_id, groups, model_name, now)
         conn.execute("UPDATE discovered_clusters SET status='inactive' WHERE topic_id=? AND status='active'", (topic_id,))
         conn.execute("DELETE FROM cluster_members WHERE topic_id=?", (topic_id,))
         memberships = dict.fromkeys(keys, (-1, 0.0))
@@ -502,9 +539,9 @@ class ZeroCostTopicEngine:
                       *group["resonance"])
             cluster_id = matches.get(i)
             if cluster_id is not None:
-                conn.execute(f"""UPDATE discovered_clusters SET keywords_json=?,display_title=?,centroid=?,dim=?,
+                conn.execute(f"""UPDATE discovered_clusters SET model_name=?,keywords_json=?,display_title=?,centroid=?,dim=?,
                     cohesion_score=?,work_count=?,unique_authors=?,spike_ratio=?,leading_platform=?,last_active=?,metrics_json=?,
-                    {resonance_assignments},status='active' WHERE cluster_id=?""", (*values, cluster_id))
+                    {resonance_assignments},status='active' WHERE cluster_id=?""", (model_name, *values, cluster_id))
             else:
                 cluster_id = conn.execute(f"""INSERT INTO discovered_clusters
                     (keywords_json,display_title,centroid,dim,cohesion_score,work_count,unique_authors,spike_ratio,
@@ -540,6 +577,7 @@ class ZeroCostTopicEngine:
                              ((topic_id, macro_id, *point) for point in series if point[0] >= lower))
         conn.execute("INSERT OR REPLACE INTO topic_cluster_state VALUES (?,?,?,?,?,?,?)",
                      (topic_id, now, engine, model_name, lower, window_hours, guidance))
+        save_history(conn, topic_id, now, model_name, groups, edges)
 
 
 def traffic_series(series, lower, limit=72):

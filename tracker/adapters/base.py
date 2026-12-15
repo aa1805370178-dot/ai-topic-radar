@@ -54,6 +54,8 @@ class NormalizedWork:
     author_id: str = ""
     follower_count: int | None = None
     replace_tags: bool = True
+    sample_page: int | None = None
+    sample_category: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,9 @@ class BoardEntry:
     url: str = ""
     board: str = "公开热榜"
     category: str = ""
+    metrics: MetricPoint | None = None
+    published: int = 0
+    author_id: str = ""
 
 
 @dataclass(frozen=True)

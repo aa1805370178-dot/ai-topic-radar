@@ -105,6 +105,26 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(data["items"][0]["heat"], 100)
         self.assertFalse(data["has_more"])
 
+    def test_snapshot_frequency_and_chart_changes_are_independent(self):
+        def observe(seconds_ago, names, heat):
+            self.db.save_boards([BoardEntry("微博", self.now-seconds_ago, title, index, heat)
+                                 for index, title in enumerate(names, 1)])
+            return sections.sample_history(self.db, self.now, "微博")["boards"][0]
+
+        first = observe(3600, "甲乙", 100)
+        self.assertIsNone(first["median_snapshot_seconds"])
+        self.assertIsNone(first["last_position_change_at"])
+        duplicate = observe(3600, "甲乙", 120)
+        self.assertEqual(duplicate["snapshot_count"], 1)
+        heat_only = observe(3000, "甲乙", 200)
+        self.assertEqual(heat_only["median_snapshot_seconds"], 600)
+        self.assertIsNone(heat_only["last_position_change_at"])
+        reordered = observe(2400, "乙甲", 200)
+        self.assertEqual(reordered["last_position_change_at"], self.now-2400)
+        unchanged = observe(0, "乙甲", 300)
+        self.assertEqual(unchanged["median_snapshot_seconds"], 600)
+        self.assertEqual(unchanged["last_position_change_at"], self.now-2400)
+
     def test_douyin_clock_and_mirror_use_no_credentials(self):
         adapter = object.__new__(Douyin)
         adapter.http = Mock(return_value={"status_code": 0, "active_time": "2025-01-01 08:00:00",
@@ -147,6 +167,13 @@ class SectionTests(unittest.TestCase):
             for _ in range(2):
                 data = client.get("/api/sections?refresh=true").json()
                 self.assertEqual(data["sections"][0]["section"], "游戏")
+            policy = data["refresh_policy"]
+            self.assertEqual(policy["foreground_seconds"], 300)
+            self.assertEqual(policy["background_seconds"], HOUR)
+            self.assertEqual(policy["partition_seconds"], HOUR)
+            self.assertFalse(policy["background_enabled"])
+            self.assertEqual(policy["checked_at"], data["checked_at"])
+            self.assertEqual(client.get("/api/sections/samples").json()["refresh_policy"], policy)
             public.assert_called_once()
             self.assertEqual(client.get("/api/sections?platform=不存在").status_code, 422)
             self.assertEqual(client.get("/api/sections/curves?section=游戏").json()["series"]["B站"][0]["value"], 100)

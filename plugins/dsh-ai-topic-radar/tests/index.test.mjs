@@ -8,7 +8,12 @@ import { apply, inject, name } from '../lib/index.js'
 
 function tools(config) {
   const definitions = new Map()
-  apply({ tools: { register: definition => definitions.set(definition.name, definition) } }, config)
+  apply({ tools: { register: definition => definitions.set(definition.name, definition) },
+    skills: { register(skill) {
+      assert.equal(skill.name, 'ai-topic-radar')
+      assert.ok(skill.content.includes('radar_platform_trends'))
+      assert.ok(skill.description.length > 10)
+    } } }, config)
   return definitions
 }
 
@@ -26,7 +31,7 @@ function json(response, data, status = 200) {
 
 const ping = { ok: true, service: 'ai-topic-radar', version: '2.0.0' }
 
-test('registers fifteen Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
+test('registers Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
   const seen = []
   const masked = { platforms: { 'B站': { configured: true, masked_preview: 'cookie=***' } } }
   const server = createServer(async (request, response) => {
@@ -48,8 +53,8 @@ test('registers fifteen Cordis tools with raw schemas and calls the expected HTT
   const definitions = tools({ url: await listen(server) })
   t.after(() => new Promise(resolve => server.close(resolve)))
   assert.equal(name, 'dsh-ai-topic-radar')
-  assert.deepEqual(inject, ['tools'])
-  assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_agent_summary', 'radar_topic_curves', 'radar_topic_boards', 'radar_board_clusters', 'radar_chart_samples', 'radar_section_rankings', 'radar_section_curves', 'radar_topic_clusters',
+  assert.deepEqual(inject, ['tools', 'skills'])
+  assert.deepEqual([...definitions.keys()], ['radar_traffic_summary', 'radar_agent_summary', 'radar_platform_trends', 'radar_event_history', 'radar_topic_curves', 'radar_topic_boards', 'radar_board_clusters', 'radar_chart_samples', 'radar_section_rankings', 'radar_section_curves', 'radar_topic_clusters',
     'radar_cluster_works', 'radar_work_history', 'radar_manage_topic', 'radar_ingest_metrics', 'radar_run_sample',
     'radar_schedule_status', 'radar_auth_status'])
   for (const definition of definitions.values()) {
@@ -60,6 +65,13 @@ test('registers fifteen Cordis tools with raw schemas and calls the expected HTT
       [{ type: 'text', text: '{"ok":true}' }])
   }
   const call = (tool, args) => definitions.get('radar_' + tool).execute(args)
+  assert.deepEqual(await call('platform_trends', { platform: 'B站', topic_id: 17 }),
+    { method: 'GET', path: '/api/agent/platform-trends', query: { platform: 'B站', topic_id: '17', hours: '3', limit: '5', sort_by: 'heat' }, body: null })
+  for (const sort_by of ['revisit_rate', 'accelerating_authors', 'rate_gain']) {
+    assert.equal((await call('platform_trends', { platform: 'B站', topic_id: 17, sort_by })).query.sort_by, sort_by)
+  }
+  assert.deepEqual(await call('event_history', {topic_id: 17, event_id: 11}),
+    {method:'GET', path:'/api/topics/17/events',query:{event_id:'11'},body:null})
   assert.equal((await call('topic_boards', { topic_id: 17, platform: '微博' })).path, '/api/topics/17/boards')
   assert.equal((await call('board_clusters', {})).path, '/api/sections/clusters')
   assert.equal((await call('chart_samples', { platform: 'B站', board: '分区榜·游戏' })).path, '/api/sections/samples')
@@ -172,19 +184,18 @@ test('forwards BYOD work observations and board snapshots as JSON', async t => {
   t.after(() => new Promise(resolve => server.close(resolve)))
   const schema = tool.parameters
   assert.deepEqual(schema.required, ['topic_id'])
-  assert.deepEqual(schema.anyOf, ['works', 'boards'].map(key =>
-    ({ required: [key], properties: { [key]: { minItems: 1 } } })))
-  assert.equal(schema.properties.source.maxLength, 64)
-  assert.equal(schema.properties.works.maxItems, 200)
-  assert.equal(schema.properties.boards.maxItems, 200)
+  assert.doesNotMatch(JSON.stringify(schema), /anyOf|minimum|maximum|maxItems|minItems|minLength|maxLength/)
   assert.equal(schema.properties.works.items.additionalProperties, false)
-  assert.deepEqual(schema.properties.works.items.anyOf, [{ required: ['work_id'] }, { required: ['url'] }])
-  assert.equal(schema.properties.works.items.properties.likes.minimum, 0)
   assert.equal(schema.properties.boards.items.additionalProperties, false)
-  assert.equal(schema.properties.boards.items.properties.rank.minimum, 1)
   const works = [{ platform: 'B站', url: 'https://www.bilibili.com/video/BV1Ab411c7ZZ',
     title: 'AI 作品', ts: 1750000000, views: 120, pin: false }]
   const boards = [{ platform: '微博', title: 'AI 榜单', rank: 2, heat: 80 }]
+  for (const invalid of [{}, { works: [] }, { works, source: 'a'.repeat(65) },
+    { works: Array(201).fill(works[0]) }, { boards: Array(201).fill(boards[0]) },
+    { works: [{ ...works[0], url: undefined }] }, { works: [{ ...works[0], likes: -1 }] },
+    { boards: [{ ...boards[0], rank: 0 }] }]) {
+    await assert.rejects(tool.execute({ topic_id: 17, ...invalid }), /Invalid arguments/)
+  }
   assert.deepEqual(await tool.execute({ topic_id: 17, works, boards, source: result.source }), result)
   await tool.execute({ topic_id: 17, boards })
   assert.deepEqual(requests, [

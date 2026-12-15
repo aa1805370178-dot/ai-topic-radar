@@ -1,3 +1,4 @@
+import random
 import re
 import time
 from dataclasses import replace
@@ -144,6 +145,34 @@ class Bilibili(PlatformAdapter):
         return self._charts(now, channel, [("综合排行榜", "ranking/v2", {"rid": 0, "type": "all"}),
                                            ("热门榜", "popular", {"pn": 1, "ps": 40})])
 
+    def recent_uploads(self, now, draws=None):
+        """One uniform page per equal-width band. The feed is a moving, truncated frame."""
+        items = []
+        rng = random.SystemRandom()
+        plan = [{"start": start, "end": start + 4799, "page": rng.randrange(start, start + 4800),
+                 "page_probability": 1 / 4800, "status": "skipped", "returned": 0, "eligible": 0}
+                for start in (1, 4801, 9601)]
+        if draws is not None:
+            draws.extend(plan)
+        for draw in plan:
+            try:
+                rows = self._web("newlist", {"rid": 0, "pn": draw["page"], "ps": 50})["archives"]
+                draw.update(returned=min(len(rows), 50), status="ok" if rows else "empty")
+                for row in rows[:50]:
+                    if not isinstance(row, dict):
+                        continue
+                    work = self.normalize(row)
+                    if work and work.metrics.has_data() and now - 86400 < work.published <= now:
+                        category = row.get("tid") or row.get("tid_v2")
+                        items.append(replace(work, sample_page=draw["page"],
+                                             sample_category=str(category) if str(category).isdigit() else "unknown"))
+                        draw["eligible"] += 1
+            except (Unavailable, requests.RequestException, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                draw["status"] = "failed"
+                if getattr(exc, "blocked", False) or isinstance(exc, OSError):
+                    break
+        return items
+
     def partition_boards(self, now):
         charts = [("分区榜·" + name, "ranking/v2", {"rid": rid, "type": "all"})
                   for rid, name in PARTITIONS.items()]
@@ -163,9 +192,12 @@ class Bilibili(PlatformAdapter):
                 for rank, row in enumerate(rows[:100], 1):
                     if not isinstance(row, dict) or not row.get("title") or not valid_id(self.platform, str(row.get("bvid", ""))):
                         continue
-                    entries.append(self.board_entry(now, row["title"], rank, url=work_url(self.platform, row["bvid"]),
+                    entry = self.board_entry(now, row["title"], rank, url=work_url(self.platform, row["bvid"]),
                         board=board, category=row.get("pid_name_v2") or row.get("tnamev2")
-                        or row.get("tname_v2") or row.get("tname")))
+                        or row.get("tname_v2") or row.get("tname"))
+                    work = self.normalize(row) if isinstance(row.get("stat"), dict) else None
+                    entries.append(replace(entry, metrics=work.metrics, published=work.published,
+                                           author_id=work.author) if work else entry)
             except (Unavailable, requests.RequestException, OSError, KeyError, TypeError, ValueError) as exc:
                 failure = exc
                 if extended and (getattr(exc, "blocked", False) or isinstance(exc, OSError)):

@@ -15,6 +15,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from pydantic.json_schema import SkipJsonSchema
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .platform_trends import TrendSort
 from . import PLATFORMS, ROOT, VERSION, board_clusters, sections
 from .adapters import verify_credentials
 from .adapters.base import BoardEntry, MetricPoint, NormalizedWork, clean_text, parse_work_url, work_url
@@ -353,7 +354,8 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     def section_samples(platform: ClusterPlatform = "", board: Annotated[str, Query(max_length=80)] = "",
                         limit: Annotated[int, Query(ge=1, le=100)] = 20,
                         offset: Annotated[int, Query(ge=0, le=2147483647)] = 0):
-        return agent_output(sections.sample_history(db, now_ts(), platform, board, limit, offset))
+        data = sections.sample_history(db, now_ts(), platform, board, limit, offset)
+        return agent_output(data | {"refresh_policy": sections.refresh_policy(app.state.scheduler)})
 
     @app.get("/api/sections/curves")
     def section_curves(section: Annotated[str, Query(min_length=1, max_length=80)],
@@ -373,7 +375,8 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         if refresh:
             scheduler.refresh_sections()
         result = sections.rankings(db, now_ts(), platform, limit, examples)
-        return agent_output(result | {"checked_at": scheduler.sections_checked})
+        return agent_output(result | {"checked_at": scheduler.sections_checked,
+                                      "refresh_policy": sections.refresh_policy(scheduler)})
 
     @app.get("/api/agent/summary")
     def agent_summary(topic_id: int | None = None, range: Period = "24h",
@@ -612,6 +615,42 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
     def get_maintenance_status():
         with db.connect() as conn:
             return maintenance_status(conn)
+
+    @app.get("/api/topics/{topic_id}/events")
+    def events(topic_id: int, event_id: Annotated[int, Query(ge=1, lt=2**63)] | None = None,
+               at: Annotated[int, Query(ge=0, lt=2**63)] | None = None,
+               limit: Annotated[int, Query(ge=1, le=100)] = 12,
+               member_limit: Annotated[int, Query(ge=0, le=100)] = 10,
+               offset: Annotated[int, Query(ge=0, le=2**31-1)] = 0):
+        from .event_history import history
+        get_topic(topic_id)
+        with db.connect() as conn:
+            return agent_output(history(conn, topic_id, event_id, limit, at, member_limit, offset))
+
+    @app.get("/api/agent/platform-trends")
+    def platform_trends(platform: Platform, topic_id: Annotated[int, Query(ge=1, lt=2**63)] | None = None,
+                        hours: Annotated[int, Query(ge=1, le=12)] = 3,
+                        limit: Annotated[int, Query(ge=1, le=10)] = 5, sort_by: TrendSort = "heat"):
+        from .platform_trends import platform_trends as analyze
+        if topic_id is None and sort_by in ("accelerating_authors", "rate_gain", "revisit_rate"):
+            raise HTTPException(422, "按同批回访排序需要传入 topic_id")
+        if topic_id is not None and platform not in get_topic(topic_id)["platforms"]:
+            raise HTTPException(422, "未追踪该平台")
+        with db.connect() as conn:
+            result = analyze(conn, platform, topic_id, now_ts(), hours, limit, sort_by)
+        return agent_output(result)
+
+    @app.get("/api/topics/{topic_id}/site-ranks")
+    def estimated_ranks(topic_id: int, refresh: bool = False):
+        """关键词在跨分区样本中的话题估算名次。"""
+        from .site_ranks import site_ranks
+        topic = get_topic(topic_id)
+        scheduler = app.state.scheduler
+        if refresh:
+            scheduler.refresh_sections()
+        with db.connect() as conn:
+            result = site_ranks(conn, topic, now_ts())
+        return agent_output(result | {"refresh_policy": sections.refresh_policy(scheduler)})
 
     @app.get("/api/topics/{topic_id}/boards")
     def topic_boards(topic_id: int, range: Period = "24h", platform: Platform | None = None,

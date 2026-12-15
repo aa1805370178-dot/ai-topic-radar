@@ -5,13 +5,25 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from math import log2
-from .board_stats import link
+from .board_stats import link, position_kind, snapshot_interval
 from .adapters.bilibili import Bilibili, PARTITIONS
 
 from . import PLATFORMS
 from .db import DAY, HOUR, safe_url
 
+CHECK_INTERVAL = 5 * 60
+BACKGROUND_INTERVAL = HOUR
+PARTITION_INTERVAL = HOUR
 MAX_AGE = 3 * HOUR
+
+
+def refresh_policy(scheduler):
+    return {"foreground_seconds": CHECK_INTERVAL, "background_seconds": BACKGROUND_INTERVAL,
+            "background_enabled": scheduler.status()["running"], "partition_seconds": PARTITION_INTERVAL,
+            "checked_at": scheduler.sections_checked or None,
+            "method": "雷达检查周期。上游更新时间可能不同，备用榜仅在主来源不可用时尝试。"}
+
+
 # Map common platform subdivisions, then use conservative title hints for unlabeled charts.
 RULES = {
     "游戏": r"游戏|电竞|王者荣耀|原神|崩铁|英雄联盟|和平精英|黑神话|无畏契约|三角洲行动|KPL|LPL",
@@ -90,13 +102,18 @@ def cache_boards(conn, entries):
 def refresh(scheduler, now):
     """Reuse the existing adapter credentials and the public fallback. Isolate source failures."""
     with scheduler.db.connect() as conn:
-        stamp = conn.execute("SELECT MAX(ts) FROM section_samples WHERE platform='B站' AND board LIKE '分区榜·%'").fetchone()[0]
+        stamp = conn.execute("SELECT MAX(ts) FROM bili_reference").fetchone()[0]
+    uploads, draws = [], []
 
     def platform_board(platform):
         try:
             with scheduler.adapter_factory(platform, scheduler.vault, scheduler.browser) as adapter:
                 rows = adapter.collect("board", now).items
-                if rows and isinstance(adapter, Bilibili) and (not stamp or now - stamp >= HOUR):
+                if isinstance(adapter, Bilibili) and (not stamp or now - stamp >= PARTITION_INTERVAL):
+                    try:
+                        uploads.extend(adapter.recent_uploads(now, draws))
+                    except Exception:
+                        pass  # Independent of chart availability.
                     try:
                         rows = rows + adapter.partition_boards(now)
                     except Exception:
@@ -125,6 +142,27 @@ def refresh(scheduler, now):
                          for row in rows if -300 <= now - row.ts <= MAX_AGE)
     with scheduler.db.connect(write=True) as conn:
         cache_boards(conn, items)
+        if draws or uploads or any(row.board.startswith("分区榜·") for row in items):
+            from .site_ranks import save_reference
+            save_reference(conn, now, items, uploads, redact, draws)
+
+
+def legacy_samples(conn, now, platform=""):
+    # Earlier versions already captured some complete lists during topic sampling.
+    old = conn.execute("""SELECT platform,board,ts,title,rank,heat,url FROM board_snapshots b
+        WHERE ts BETWEEN ? AND ? AND (?='' OR platform=?)
+        AND board IN ('公开热榜','热点榜','热门榜','综合排行榜','主榜','实时热点榜','热搜榜（60s 镜像）')
+        AND NOT EXISTS (SELECT 1 FROM section_samples s WHERE
+            (s.platform,s.board,s.ts)=(b.platform,b.board,b.ts)) ORDER BY ts, rank""",
+        (now - DAY, now, platform, platform)).fetchall()
+    legacy = defaultdict(list)
+    for row in old:
+        legacy[row["platform"], row["board"], row["ts"]].append(row)
+    snapshots = defaultdict(dict)
+    for (name, label, ts), items in legacy.items():
+        if len(items) >= 10 and all(row["rank"] == n for n, row in enumerate(items, 1)):
+            snapshots[name, label][ts] = items
+    return snapshots
 
 
 def sample_history(db, now, platform="", board="", limit=20, offset=0):
@@ -133,20 +171,7 @@ def sample_history(db, now, platform="", board="", limit=20, offset=0):
         rows = conn.execute("""SELECT platform,board,ts,items FROM section_samples
             WHERE ts BETWEEN ? AND ? AND (?='' OR platform=?) ORDER BY platform,board,ts""",
             (now - DAY, now, platform, platform)).fetchall()
-        # Earlier versions already captured some complete lists during topic sampling.
-        old = conn.execute("""SELECT platform,board,ts,title,rank,heat,url FROM board_snapshots b
-            WHERE ts BETWEEN ? AND ? AND (?='' OR platform=?)
-            AND board IN ('公开热榜','热点榜','热门榜','综合排行榜','主榜','实时热点榜','热搜榜（60s 镜像）')
-            AND NOT EXISTS (SELECT 1 FROM section_samples s WHERE
-                (s.platform,s.board,s.ts)=(b.platform,b.board,b.ts)) ORDER BY ts, rank""",
-            (now - DAY, now, platform, platform)).fetchall()
-    legacy = defaultdict(list)
-    for row in old:
-        legacy[row["platform"], row["board"], row["ts"]].append(row)
-    snapshots = defaultdict(dict)
-    for (name, label, ts), items in legacy.items():
-        if len(items) >= 10 and all(row["rank"] == n for n, row in enumerate(items, 1)):
-            snapshots[name, label][ts] = items
+        snapshots = legacy_samples(conn, now, platform)
     for row in rows:
         snapshots[row["platform"], row["board"]][row["ts"]] = json.loads(row["items"])
     choices = []
@@ -155,15 +180,24 @@ def sample_history(db, now, platform="", board="", limit=20, offset=0):
             pair[0][0], -max(pair[1]), pair[0][1].startswith("分区榜·"), pair[0][1])):
         seen = {}
         latest = max(history)
+        previous = None
+        last_change = None
         for ts, items in sorted(history.items()):
+            positions = set()
             for item in items:
                 url = link(name, item["title"], item["url"])
                 key = url if name == "B站" and "/video/" in url else item["title"]
+                positions.add((key, item["rank"]))
                 record = seen.setdefault(key, {"first_seen": ts, "best_rank": item["rank"], "samples": 0})
                 record.update(title=item["title"], url=url, last_seen=ts, heat=item["heat"],
                               latest_rank=item["rank"] if ts == latest else None,
                               best_rank=min(record["best_rank"], item["rank"]), samples=record["samples"] + 1)
+            if previous is not None and positions != previous:
+                last_change = ts
+            previous = positions
         choices.append({"platform": name, "board": label, "latest_ts": latest, "stale": now - latest > MAX_AGE,
+                        "position_kind": position_kind(name, label),
+                        "median_snapshot_seconds": snapshot_interval(history), "last_position_change_at": last_change,
                         "snapshot_count": len(history), "distinct_count": len(seen), "latest_count": len(history[latest])})
         if (not board or label == board) and not candidates:
             candidates = {"platform": name, "board": label, "entries": list(seen.values())}
@@ -171,7 +205,8 @@ def sample_history(db, now, platform="", board="", limit=20, offset=0):
     entries.sort(key=lambda x: (x["latest_rank"] is None, x["latest_rank"] or 0, -x["last_seen"], x["best_rank"]))
     return {"boards": choices, **candidates, "items": entries[offset:offset+limit], "offset": offset,
             "has_more": offset + limit < len(entries), "start": now - DAY, "end": now,
-            "method": "最近24小时已观测的各榜样本，按视频链接或标题在榜内去重。末次未见不能证明落榜。热度为末次见到时的值。"
+            "method": "B站热门榜的 list_position 是综合热门列表位置。最近24小时已观测的各榜样本，按视频链接或标题在榜内去重。末次未见不能证明落榜。热度为末次见到时的值。"
+                      "间隔为相邻快照时间差的中位数。名次变化按相邻快照的榜内成员与名次判断。"
                       "微博60s镜像时间为读取时间。分区榜仅供查阅和语义聚类，未用于综合榜分区占比。"}
 
 

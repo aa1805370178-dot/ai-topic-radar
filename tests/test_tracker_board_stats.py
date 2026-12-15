@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from tracker.adapters.base import BoardEntry
 from tracker.analytics import (agent_topic_summary, aggregate_topic, board_signal, calculate_buckets, curves,
-                               topic_summary)
+                               topic_heat, topic_summary, COVERAGE)
 from tracker.board_clusters import compute, view
 from tracker.board_stats import board_report
 from tracker.clustering import GPU_MODEL, ZeroCostTopicEngine, drive_stats, traffic_rollup
@@ -40,6 +40,8 @@ class BoardReportTests(unittest.TestCase):
             self.assertEqual(report["first_place_count"], 3)
             main, extra, empty = report["boards"]
             self.assertEqual((main["first_place_count"], extra["first_place_count"], empty["matched_count"]), (2, 1, 0))
+            self.assertEqual(main["median_snapshot_seconds"], 1)
+            self.assertIsNone(extra["median_snapshot_seconds"])
             previous = main["items"][1]
             self.assertEqual(previous["first_place_samples"], 2)
             self.assertEqual(previous["heat_at_best"], 5)
@@ -52,6 +54,67 @@ class BoardReportTests(unittest.TestCase):
             agent = agent_topic_summary(conn, self.topic, "24h", 3, self.now, include_clusters=False)
             self.assertIsNone(agent["platform_comparison"]["B站"]["board_best_rank"])
             self.assertEqual(agent["board_report"], report)
+
+    def test_topic_heat_compares_same_windows_and_does_not_rank_missing_data(self):
+        def point(platform, ago, score):
+            return {"bucket_ts": self.now - ago * HOUR, "platform": platform, "normalized_index": score,
+                    "coverage": COVERAGE["delta_engagement"]}
+
+        rows = [point("B站", 1, 40), point("微博", 1, 60), point("B站", 24, 80),
+                point("微博", 0, 99), point("微博", 25, 99), point("抖音", 2, 0)]
+        result = topic_heat(rows, ["B站", "微博", "抖音", "小红书"], self.now)
+        current, day = result["current"], result["day"]
+        self.assertEqual(current["index"], 50)
+        self.assertEqual(current["platforms"][0]["platform"], "微博")
+        self.assertEqual([row["rank"] for row in current["platforms"]], [1, 2, None, None])
+        self.assertEqual(day["index"], 40)
+        self.assertEqual(day["platforms"][0]["platform"], "B站")
+        self.assertEqual([row["score"] for row in day["platforms"]], [120, 60, 0, None])
+        self.assertIsNone(topic_heat([], ["B站"], self.now)["current"]["index"])
+
+    def test_current_peak_and_other_boards_stay_separate(self):
+        from tracker.sections import cache_boards
+
+        chart = "综合排行榜"
+        self.db.save_boards([
+            BoardEntry("B站", self.now-1800, "游戏甲", 22, board=chart),
+            BoardEntry("B站", self.now-1800, "游戏乙", 30, board=chart),
+            BoardEntry("B站", self.now-1800, "游戏丙", 3, board="热门榜"),
+            BoardEntry("微博", self.now-1800, "游戏丁", 1),
+        ])
+        with self.db.connect(write=True) as conn:
+            cache_boards(conn, [
+                BoardEntry("B站", self.now-60, "游戏乙", 27, board=chart),
+                BoardEntry("B站", self.now-60, "游戏戊", 1, board="分区榜·游戏"),
+            ])
+            def read(end):
+                return board_report(conn, self.topic, self.now-DAY, end, limit=1)
+            report = read(self.now)
+            self.assertEqual(len(report["boards"]), 3)
+            main = next(b for b in report["boards"] if b["board"] == chart)
+            self.assertEqual(main["snapshot_count"], 2)
+            self.assertEqual(main["items"][0]["title"], "游戏甲")
+            self.assertEqual(main["current_leader"]["title"], "游戏乙")
+            self.assertEqual(main["current_leader"]["rank"], 27)
+            self.assertEqual(main["peak_leader"]["rank"], 22)
+            self.assertEqual(report["first_place_count"], 1)
+            stale = read(self.now+4*HOUR)
+            self.assertTrue(all(b["current_leader"] is None for b in stale["boards"]))
+            cache_boards(conn, [BoardEntry("B站", self.now, "其他内容", 1, board=chart)])
+            latest = next(b for b in read(self.now)["boards"] if b["board"] == chart)
+            self.assertIsNone(latest["current_leader"])
+            self.assertEqual(latest["peak_leader"]["rank"], 22)
+
+    def test_popular_feed_is_not_a_first_place_rank(self):
+        self.db.save_boards([BoardEntry("B站", self.now, "游戏热门", 1, board="热门榜")])
+        with self.db.connect() as conn:
+            result = topic_summary(conn, self.topic, self.now, include_metrics=False)
+        board, = result["board_report"]["boards"]
+        self.assertEqual(board["position_kind"], "list_position")
+        self.assertEqual(board["current_leader"]["rank"], 1)
+        self.assertEqual(board["first_place_count"], 0)
+        self.assertEqual(board["items"][0]["first_place_samples"], 0)
+        self.assertIsNone(result["board_best_rank"])
 
     def test_no_synthetic_best_title(self):
         self.db.save_boards([BoardEntry("B站", self.now, "游戏甲", 1, 0),

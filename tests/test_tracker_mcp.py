@@ -27,7 +27,7 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.initialize()).serverInfo.name, "ai-topic-radar")
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 self.assertEqual(set(tools), {"radar_agent_summary", "radar_traffic_summary", "radar_topic_curves", "radar_topic_clusters",
-                                              "radar_cluster_works", "radar_work_history",
+                                              "radar_cluster_works", "radar_work_history", "radar_platform_trends", "radar_event_history",
                                              "radar_list_topics", "radar_topic_boards", "radar_board_clusters", "radar_chart_samples", "radar_section_rankings", "radar_section_curves",
                                              "radar_manage_topic", "radar_pin_work", "radar_ingest_metrics", "radar_run_sample",
                                              "radar_schedule_status", "radar_auth_status"})
@@ -49,6 +49,11 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                 created = await call("manage_topic", action="create", name="MCP 测试话题",
                                      keywords=["人工智能"], platforms=["B站"], status="paused")
                 topic_id = created["id"]
+                self.assertTrue(tools["radar_platform_trends"].annotations.readOnlyHint)
+                trends = await call("platform_trends", platform="B站", topic_id=topic_id)
+                self.assertEqual(trends["overall"]["measured"], 0)
+                self.assertEqual((await call("event_history", topic_id=topic_id))["links"], [])
+                self.assertEqual((await call("platform_trends", platform="微博"))["scope"], "hot_terms")
                 self.assertEqual((await call("manage_topic", action="update", topic_id=topic_id,
                                              interval_minutes=20))["interval_minutes"], 20)
                 self.assertTrue((await call("pin_work", topic_id=topic_id,

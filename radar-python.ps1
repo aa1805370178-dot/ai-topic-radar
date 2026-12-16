@@ -1,6 +1,6 @@
 function Resolve-RadarPython {
     $venvPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
-    $candidates = @($venvPython, $env:RADAR_PYTHON, 'D:\miniconda\envs\dify\python.exe', 'python.exe')
+    $candidates = @($venvPython, $env:RADAR_PYTHON, 'python.exe')
     foreach ($candidate in $candidates) {
         if (-not $candidate) { continue }
         $command = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue

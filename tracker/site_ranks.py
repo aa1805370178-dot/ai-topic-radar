@@ -5,11 +5,13 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from hashlib import sha256
+from typing import NamedTuple
 
 from . import WEIGHTS
 from .board_clusters import MIN_SIMILARITY, digest, similarity_links
 from .analytics import BASELINES
-from .board_stats import matches
+from .board_index import BoardIndex, hit_groups
+from .board_sources import NATIONAL, TERM_BOARDS, kind, ranked_video
 from .db import DAY, HOUR
 from .sections import MAX_AGE, RULES, legacy_samples
 from .topic_methods import cluster_keywords, diverse_examples
@@ -23,16 +25,14 @@ WORDS = re.compile("|".join(re.escape(t) for t in sorted(TERMS, key=lambda t: (-
                             if not t.isascii()) + r"|(?<![a-z])[a-z]{2,}(?![a-z])", re.I)
 LABEL = re.compile(r"[《【#＃]([^》】#＃\n]{2,18})[》】#＃]")
 IGNORE = {"the", "of", "to", "my", "in", "is", "and", "for", "with", "ft", "by", "vs", "up", "no", "一个", "原创", "pv", "top", "ep", "pro", "promax", "独家稿件", "bin", "reaction"}
-VERSION = "sample-v2"
-METHOD = ("先独立聚类，再按标题查询关键词并集、扣除排除词。按共同成员及相似标题计算挂载系数。"
-          "参照降权保留命中原分，各簇乘以一减系数。话题折算保留参照原分，命中分乘以最大系数。"
-          "B站榜单与新投稿各自按 BV 去重，只有榜单参与综合。按小时计算加权互动和播放，"
-          "每个窗口统一用可比增量或发布以来均速。其他平台按公开热词的热值或榜位折算。"
-          "先算各小时的样本得分占比，再对有效小时、平台分别等权平均。"
-          "多簇折算将命中分配给多个互斥参照簇，每条命中最多贡献一次。")
+VERSION = "board-flow-1"
+METHOD = ("按平台热榜逐小时计算样本得分，当前取最新有效批次，近24小时按有效小时平均。"
+          "B站全站榜和分区榜按 BV 去重，优先回访增量，样本不足时全窗用发布以来均速，推荐位置不计分。"
+          "其他平台固定一个热榜来源。标题或完整标签命中追踪词的作品只计一次，排除词优先。"
+          "保留命中总分，按重合及相似程度扣减参照话题，跨平台等权。")
 
 
-def save_reference(conn, now, entries, uploads, redact, draws=()):
+def save_reference(conn, now, entries, uploads, redact, draws=(), *, partition_attempt=None):
     """One BV per snapshot, retaining overlapping sources and the actual counter mask."""
     rows = {}
     for item in [*entries, *uploads]:
@@ -42,10 +42,15 @@ def save_reference(conn, now, entries, uploads, redact, draws=()):
             continue
         key = item.url.split("/video/")[1].split("/")[0].split("?")[0]
         source = getattr(item, "board", "新投稿")
+        if source not in (NATIONAL, "新投稿") and not source.startswith("分区榜·"):
+            continue
         if key not in rows:
             rows[key] = {"id": key, "title": redact(item.title), "published": item.published,
                          "source": source, "sources": [], "metrics": vars(item.metrics)}
         row = rows[key]
+        if source != "新投稿" and getattr(item, "tags", ()):
+            row["tags"] = [redact(t) for t in item.tags]
+            row["tags_at"] = item.tags_at or now
         creator = getattr(item, "author_id", "") or getattr(item, "author", "")
         if creator and creator != "0":
             row.setdefault("creator", digest("B站/" + creator)[:24])
@@ -56,6 +61,8 @@ def save_reference(conn, now, entries, uploads, redact, draws=()):
     conn.execute("DELETE FROM bili_reference WHERE ts < ?", (now - DAY - MAX_AGE,))
     if rows or draws:
         payload = {"videos": list(rows.values()), "draws": draws}
+        if partition_attempt:
+            payload["partition_attempt"] = partition_attempt
         conn.execute("INSERT OR REPLACE INTO bili_reference VALUES (?,?)",
                      (now, json.dumps(payload, ensure_ascii=False)))
 
@@ -105,42 +112,54 @@ def observations(conn, platforms, now, draws, history):
     """One latest observation per rolling hour, separately for each sampling frame."""
     batches = defaultdict(dict)
     if "B站" in platforms:
-        previous = {}
+        previous = defaultdict(dict)
         for stamp, raw in conn.execute("SELECT ts,items FROM bili_reference WHERE ts>? AND ts<=? ORDER BY ts",
                                        (now - DAY - MAX_AGE, now)):
             data = json.loads(raw)
             rows = data if isinstance(data, list) else data["videos"]
-            videos = list(video_sample(rows, stamp, previous))
-            if stamp <= now - DAY:
-                continue
-            hour = (now - stamp) // HOUR
-            if isinstance(data, dict):
-                draws[stamp] = data["draws"]
+            boards = [r for item in rows if (r := ranked_video(item))]
+            national = [r | {"source": NATIONAL, "sources": [NATIONAL]} for r in boards if NATIONAL in r["sources"]]
+            uploads = [r | {"source": "新投稿", "sources": ["新投稿"], "tags": []} for r in rows
+                       if "新投稿" in r.get("sources", [r["source"]])]
+            for frame, items in (("B站", boards), ("全站榜", national), ("新投稿", uploads)):
+                # A feed-only or upload-only observation cannot seed a chart delta.
+                videos = list(video_sample(items, stamp, previous[frame]))
+                if videos and stamp > now - DAY:
+                    batches[frame][(now-stamp)//HOUR] = stamp, videos
+            if stamp > now - DAY and isinstance(data, dict):
+                draws[stamp] = data.get("draws", [])
                 if data.get("semantic", {}).get("ts", now + 1) <= now:
-                    history.append(data["semantic"])
-            boards = [v for v in videos if v["source"] != "新投稿"]
-            uploads = [v for v in videos if "新投稿" in v["sources"]]
-            if boards:
-                batches["B站"][hour] = stamp, boards
-            if uploads:
-                batches["新投稿"][hour] = stamp, uploads
+                    frozen = data["semantic"]
+                    allowed = {digest(v["title"]) for v in boards}
+                    history.append(frozen | {"mapping": {k: v for k, v in frozen["mapping"].items()
+                                                          if k in allowed and digest(v) in allowed}})
 
-    def add_terms(platform, stamp, items):
+    terms = defaultdict(lambda: defaultdict(dict))
+
+    def add_terms(platform, board, stamp, items):
         hour = (now - stamp) // HOUR
-        if platform not in platforms or platform == "B站" or hour >= 24:
+        if platform not in platforms or board not in TERM_BOARDS.get(platform, ()) or not 0 <= hour < 24:
             return
         rows = {r["title"].casefold(): dict(r) for r in items}
-        if len(rows) >= 10 and stamp >= batches[platform].get(hour, (0,))[0]:
-            batches[platform][hour] = stamp, list(term_sample(rows.values()))
+        lane = terms[platform][board]
+        if len(rows) >= 10 and stamp >= lane.get(hour, (0,))[0]:
+            lane[hour] = stamp, list(term_sample(rows.values()))
 
-    for (platform, _), history in legacy_samples(conn, now).items():
-        for stamp, rows in history.items():
-            add_terms(platform, stamp, rows)
-    for platform, stamp, raw in conn.execute("""SELECT platform,ts,items FROM section_samples
+    for (platform, board), prior in legacy_samples(conn, now).items():
+        for stamp, rows in prior.items():
+            add_terms(platform, board, stamp, rows)
+    for platform, board, stamp, raw in conn.execute("""SELECT platform,board,ts,items FROM section_samples
             WHERE platform!='B站' AND ts>? AND ts<=?
             AND board IN ('公开热榜','热点榜','主榜','实时热点榜','热搜榜（60s 镜像）')
             ORDER BY ts,board""", (now - DAY, now)):
-        add_terms(platform, stamp, json.loads(raw))
+        add_terms(platform, board, stamp, json.loads(raw))
+    # A fallback is a new series. Never stitch two scales into a single day.
+    for platform, sources in terms.items():
+        def priority(label):
+            latest = max(t for t, _ in sources[label].values())
+            return now-latest > MAX_AGE, kind(platform, label) == "mirror", -latest, TERM_BOARDS[platform].index(label)
+        if available := [b for b, lane in sources.items() if lane]:
+            batches[platform] = sources[min(available, key=priority)]
     return batches
 
 
@@ -227,6 +246,10 @@ def load_inputs(conn, platforms, now):
         semantic["links"].update(snapshot.get("links", {}))
         if snapshot.get("model_name") and snapshot["model_name"] not in semantic["models"]:
             semantic["models"].append(snapshot["model_name"])
+    # Never let a deleted feed-only medoid label a group on historical replay.
+    for table, frames in (("mapping", set(batches)-{"新投稿"}), ("upload_mapping", {"新投稿"})):
+        allowed = {digest(r["title"]) for f in frames for _, rows in batches.get(f, {}).values() for r in rows}
+        semantic[table] = {k: v for k, v in semantic[table].items() if k in allowed and digest(v) in allowed}
     return {"now": now, "batches": dict(batches), "semantic": semantic, "draws": draws}
 
 
@@ -234,10 +257,21 @@ def spans_hour(samples):
     return bool(samples) and samples[-1][0] - samples[0][0] >= HOUR
 
 
-def platform_sample(platform, samples, mapping, day):
+class PlatformSample(NamedTuple):
+    titles: dict
+    weights: dict
+    groups: dict
+    coverage: dict
+    matched_weights: dict
+    excluded: set
+
+
+def platform_sample(platform, samples, mapping, day, topic):
     """Compare like with like: never pool lifetime rates and changes in one window."""
     names, weights = {}, defaultdict(float)
+    match_weights, by_title, by_tag, blocked, tagged = defaultdict(float), set(), set(), set(), set()
     states, delta_ids, sources = Counter(), set(), set()
+    evidence = {label: {"observations": 0, "score": 0.0} for label in hit_groups(set(), set())}
     observed = []
     for stamp, items in samples:
         measured = []
@@ -256,12 +290,29 @@ def platform_sample(platform, samples, mapping, day):
     used = observed if use_delta else samples
     valid = [(ts, items) for ts, items in used if any(item[field] > 0 for item in items)]
     for stamp, items in valid:
+        # A tag added at noon must not grant the morning observations to this query.
+        index = BoardIndex({(platform, x["id"]): x["title"] for x in items},
+                           {(platform, x["id"]): x.get("tags", ()) for x in items})
+        tagged.update(index.tagged)
+        hits, title_hits, tag_hits, excluded = index.select(topic["keywords"], topic["exclude"])
+        by_title.update(title_hits)
+        by_tag.update(tag_hits)
+        blocked.update(excluded)
         total = math.fsum(x[field] for x in items)
+        groups = hit_groups(title_hits, tag_hits)
+        for label, keys in groups.items():
+            evidence[label]["observations"] += len(keys)
         for item in items:
             key = platform, item["id"]
             names[key] = item["title"]
-            weights[key] += item[field] / total / len(valid)
-    coverage = {"platform": platform, "hours": len(valid), "sample_count": len(names),
+            weight = item[field] / total / len(valid)
+            weights[key] += weight
+            if topic["keywords"] and key in hits:
+                match_weights[key] += weight
+                label = next(label for label, keys in groups.items() if key in keys)
+                evidence[label]["score"] += weight
+    coverage = {"platform": platform, "source_kind": (kind(platform, next(iter(sources)))
+                if platform != "B站" and len(sources) == 1 else "sample"), "hours": len(valid), "sample_count": len(names),
                 "first": valid[0][0] if valid else None, "latest": valid[-1][0] if valid else None,
                 "sources": sorted(sources), "observed_hours": len(samples), "timestamps": [ts for ts, _ in valid],
                 "observations": sum(len(items) for _, items in samples),
@@ -269,14 +320,19 @@ def platform_sample(platform, samples, mapping, day):
                 "delta_count": len(delta_ids), "states": dict(states),
                 "delta_ratio": round(states["delta"] / states.total(), 5) if states else None,
                 "semantic_count": sum(digest(title) in mapping for title in names.values())}
-    return names, weights, reference_groups(names, mapping), coverage
+    coverage["tagged_count"] = len(tagged)
+    coverage["tag_only_count"] = len(by_tag - by_title)
+    if platform == "B站":
+        coverage["hit_groups"] = {label: stats | {"score": round(100 * stats["score"], 5)}
+                                  for label, stats in evidence.items()}
+    return PlatformSample(names, weights, reference_groups(names, mapping), coverage, match_weights, blocked)
 
 
-def similarities(names, hits, links, topic):
+def similarities(names, hits, links, blocked):
     """Sparse links from matched titles to alternatives, excluding negative keywords."""
     neighbors = defaultdict(list)
     for key, title in names.items():
-        if key not in hits and not matches(title, {"keywords": topic["exclude"], "exclude": []}):
+        if key not in hits and key not in blocked:
             neighbors[digest(title)].append(key)
     pairs = defaultdict(list)
     for hit in sorted(hits):
@@ -309,18 +365,6 @@ def attachment(hits, members, pairs):
     return round(min(1., coefficient), 8), common, len(support) - common
 
 
-def multi_attachment(hits, groups, pairs):
-    """Project once onto disjoint cluster indicators. A hit cannot back several clusters."""
-    if not hits or not groups:
-        return 0., 0, 0
-    scope = set().union(*groups)
-    support = paired_support(hits, scope, pairs)
-    squared = [math.fsum(support[k] for k in members if k in support) ** 2 / len(members)
-               for members in groups]
-    coefficient = math.sqrt(math.fsum(squared) / len(hits))
-    return round(min(1., coefficient), 8), sum(v > 0 for v in squared), len(support)
-
-
 def order(peers, target, reason):
     rows = [p.copy() for p in peers if p["score"] > 0]
     if not reason and len(rows) < 2:
@@ -336,15 +380,18 @@ def order(peers, target, reason):
 
 
 def compare(topic, samples, platform, links, day, *, audit=False):
-    active = [s for s in samples if s[3]["hours"] and (not platform or s[3]["platform"] == platform)]
+    active = [s for s in samples if s.coverage["hours"] and (not platform or s.coverage["platform"] == platform)]
     def collecting(s):
-        return s[3]["latest"] - s[3]["first"] < HOUR
+        return s.coverage["latest"] - s.coverage["first"] < HOUR
 
     waiting = day and bool(active) and all(collecting(s) for s in active)
     if day and not platform:
         active = [s for s in active if not collecting(s)]
     names, weights, groups = {}, {}, defaultdict(set)
-    for titles, values, clusters, _ in active:
+    matched, blocked = {}, set()
+    for titles, values, clusters, _, contributions, excluded in active:
+        matched.update(contributions)
+        blocked.update(excluded)
         names.update(titles)
         weights.update(values)
         for label, keys in clusters.items():
@@ -353,17 +400,16 @@ def compare(topic, samples, platform, links, day, *, audit=False):
     def score(keys):
         return round(100 * math.fsum(weights[k] for k in keys) / max(len(active), 1), 8)
 
-    hits = {k for k, title in names.items() if matches(title, topic)}
-    value = score(hits)
-    pairs = similarities(names, hits, links, topic) if hits and links else {}
-    raw, discounted, attached, positive_groups = [], [], [], []
+    hits = set(matched)
+    value = round(100 * math.fsum(matched.values()) / max(len(active), 1), 8)
+    pairs = similarities(names, hits, links, blocked) if hits and links else {}
+    discounted, attached = [], []
     grouped = set()
     for label, keys in groups.items():
         grouped.update(keys)
         base = score(keys)
         if not base:
             continue
-        positive_groups.append(keys)
         coefficient, overlap, soft = attachment(hits, keys, pairs)
         adjusted = round(base * (1 - coefficient), 8)
         row = {"name": label, "score": base, "count": len(keys)}
@@ -371,41 +417,31 @@ def compare(topic, samples, platform, links, day, *, audit=False):
             attached.append(row | {"coefficient": coefficient, "shared": overlap,
                                    "similar_count": soft, "adjusted_score": adjusted})
         if coefficient == 1:
-            continue  # Identical support replaces the cluster in both views.
-        raw.append(row)
+            continue  # Identical support replaces the cluster in the comparison.
         discounted.append(row | {"score": adjusted})
     attached.sort(key=lambda r: (-r["coefficient"], -r["score"], r["name"]))
-    anchor = attached[0] if attached else None
     sufficient = len(hits) >= 2 or any(key[0] != "B站" for key in hits)
-    quiet = [s[3] for s in samples if platform == s[3]["platform"] and s[3]["observations"] and not s[3]["hours"]]
+    quiet = [s.coverage for s in samples if platform == s.coverage["platform"] and s.coverage["observations"] and not s.coverage["hours"]]
     reason = ("collecting" if waiting else "no_activity" if quiet else "no_sample" if not active else "no_match" if not hits
               else "insufficient_matches" if not sufficient or not value else None)
     target = {"name": topic["name"], "score": value if hits else None, "count": len(hits), "target": True}
     primary = order(discounted, target.copy(), reason)
-    adjusted = round(value * anchor["coefficient"], 8) if anchor else None
-    alternate = order(raw, target | {"score": adjusted}, reason or (None if adjusted else "no_attachment"))
-    coefficient, cluster_count, supported = multi_attachment(hits, positive_groups, pairs)
-    multi_score = round(value * coefficient, 8) if coefficient else None
-    multi = order(raw, target | {"score": multi_score}, reason or (None if multi_score else "no_attachment"))
-    multi.update(coefficient=coefficient, cluster_count=cluster_count, supported=supported)
     if not audit:
-        shown = attached[:5] + primary["leaders"] + alternate["leaders"] + multi["leaders"]
+        shown = attached[:5] + primary["leaders"]
         profiles = cluster_keywords(names, groups, {r["name"] for r in shown if not r.get("target")})
         for peer in shown:
             if not peer.get("target") and profiles.get(peer["name"]):
                 peer["keywords"] = profiles[peer["name"]]
-    coverage = [s[3] for s in active] or quiet
+    coverage = [s.coverage for s in active] or quiet
     fingerprint = sha256(json.dumps([(name, sorted(members), score(members))
                                      for name, members in sorted(groups.items())]).encode()).hexdigest()
     result = primary | {"platform": platform or "综合", "sample_count": len(names), "matched_count": len(hits),
+                        "tag_only_count": sum(c["tag_only_count"] for c in coverage),
                         "grouped_count": len(grouped), "grouped_score": score(grouped),
                         "reference_id": fingerprint, "reference_count": len(groups),
                         "platform_count": len(active), "hours": min((c["hours"] for c in coverage), default=0),
                         "coverage": coverage, "attachments": attached[:5], "attachment_count": len(attached),
-                        "projection": alternate, "multi_projection": multi,
-                        "rank_gap": (alternate["rank"] - primary["rank"]
-                            if alternate["rank"] and primary["rank"] else None),
-                        "titles": diverse_examples(hits, names, weights, links) if not audit else []}
+                        "titles": diverse_examples(hits, names, matched, links) if not audit else []}
     if audit:
         result["raw_scores"] = {name: score(keys) for name, keys in groups.items()}
         result["hits"] = sorted(hits)
@@ -418,12 +454,26 @@ def score_window(topic, batches, semantic, day, now, draws, *, audit=False):
         samples = sorted(batches.get(key, {}).values())
         return samples if day else [s for s in samples[-1:] if now - s[0] <= MAX_AGE]
 
-    samples = [platform_sample(p, window(p), semantic["mapping"], day) for p in topic["platforms"]]
+    samples = [platform_sample(p, window(p), semantic["mapping"], day, topic) for p in topic["platforms"]]
     rows = [compare(topic, samples, p, semantic["links"], day, audit=audit) for p in [None, *topic["platforms"]]]
     if "B站" in topic["platforms"]:
         board = next(row for row in rows if row["platform"] == "B站")
+        from .adapters.bilibili import PARTITIONS
+        expected = {"分区榜·" + label for label in PARTITIONS.values()}
+        for source in board["coverage"]:
+            counted = set(source["timestamps"])
+            panels = [{b for item in items for b in item.get("sources", [item["source"]])}
+                      for ts, items in window("B站") if ts in counted]
+            board["chart_coverage"] = {
+                "complete_hours": sum(expected | {NATIONAL} <= p for p in panels),
+                "hours": len(panels), "expected": len(expected),
+                "latest_partitions": len(panels[-1] & expected) if panels else 0,
+                "latest_national": bool(panels and NATIONAL in panels[-1])}
+        if "全站榜" in batches:
+            national = platform_sample("B站", window("全站榜"), semantic["mapping"], day, topic)
+            board["national"] = compare(topic, [national], "B站", semantic["links"], day, audit=audit)
         batches_upload = window("新投稿")
-        sample = platform_sample("B站", batches_upload, semantic["upload_mapping"], day)
+        sample = platform_sample("B站", batches_upload, semantic["upload_mapping"], day, topic)
         upload = compare(topic, [sample], "B站", semantic["links"], day, audit=audit)
         strata = Counter((int((ts - item["published"]) // (6 * HOUR)), item.get("category", "unknown"))
                          for ts, items in batches_upload for item in items)
@@ -443,7 +493,7 @@ def score_window(topic, batches, semantic, day, now, draws, *, audit=False):
 
 def evaluate(topic, inputs, *, audit=False):
     return {"topic_id": topic["id"], "generated_at": inputs["now"], "estimated": True, "method": METHOD,
-            "version": VERSION, "experiment": "multi-v1", "models": inputs["semantic"]["models"], "calibrated": False,
+            "version": VERSION, "models": inputs["semantic"]["models"], "calibrated": False,
             "current": score_window(topic, **inputs, day=False, audit=audit),
             "day": score_window(topic, **inputs, day=True, audit=audit)}
 

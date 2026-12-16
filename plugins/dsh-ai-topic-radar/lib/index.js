@@ -218,13 +218,14 @@ export function apply(ctx, rawConfig = {}) {
         query: { topic_id: args.topic_id, range: args.period ?? config.defaultRange, top_works: args.top_works ?? 5 } }))
   }
 
-  register('radar_platform_trends', '传 topic_id 查事件，same_works 按最近三轮同作对比，B站看播放时速，其他看互动时速。revisit_rate 按最新时速排，accelerating_authors 按加速作者数排，rate_gain 按时速变化排。title_focus 仅统计标题词命中子集。follow_up 单列整点后下一轮回访，slower 单列慢回访。', {
+  register('radar_platform_trends', '省略 topic_id 看热榜 rising 与 new_entries，keyword 查标题或完整标签，facet 叠加完整标签。传 topic_id 查事件，same_works 按最近三轮同作对比，B站看播放时速，其他看互动时速。revisit_rate 按最新时速排，accelerating_authors 按加速作者数排，rate_gain 按时速变化排。title_focus 仅统计标题词命中子集。follow_up 单列整点后下一轮回访，slower 单列慢回访。', {
     platform: options(platforms), topic_id: topicId,
+    keyword: { type: 'string', maxLength: 100 }, facet: { type: 'string', maxLength: 60 },
     sort_by: options(['heat','velocity','acceleration','breadth','diffusion','concentration','novelty','persistence','saturation','accelerating_authors','rate_gain','revisit_rate']),
     hours: { type: 'integer', minimum: 1, maximum: 12, default: 3 },
     limit: { type: 'integer', minimum: 1, maximum: 10, default: 5 },
   }, ['platform'], (args, signal) => request('/api/agent/platform-trends', { signal, query: {
-    platform: args.platform, topic_id: args.topic_id, hours: args.hours ?? 3, limit: args.limit ?? 5, sort_by: args.sort_by ?? 'heat',
+    platform: args.platform, topic_id: args.topic_id, keyword: args.keyword, facet: args.facet, hours: args.hours ?? 3, limit: args.limit ?? 5, sort_by: args.sort_by ?? 'heat',
   } }))
   register('radar_event_history', '查看事件成员、分裂合并关系和预测复盘。at 为截至 Unix 秒。', {
     topic_id: topicId, event_id: topicId, at: { type: 'integer', minimum: 0 },
@@ -241,7 +242,7 @@ export function apply(ctx, rawConfig = {}) {
 
   const clusterLimit = { type: 'integer', minimum: 1, maximum: 100, default: 20 }
   const clusterPlatform = { ...options(['', ...platforms]), default: '' }
-  register('radar_topic_boards', '按平台、榜名单独核对关键词命中和登顶条目，每榜单独分页。', {
+  register('radar_topic_boards', '按平台和榜名核对命中，rank_eligible 为 false 时只报列表位置。feed_comparison 对比登录与访客，collection 显示采集状态。', {
     topic_id: topicId, period, platform: options(platforms), board: { type: 'string' },
     limit: clusterLimit, offset: { type: 'integer', minimum: 0, maximum: 2147483647 },
   }, ['topic_id'], (args, signal) => request(topicPath(args.topic_id) + '/boards', { signal, query: {

@@ -30,7 +30,7 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                                               "radar_cluster_works", "radar_work_history", "radar_platform_trends", "radar_event_history",
                                              "radar_list_topics", "radar_topic_boards", "radar_board_clusters", "radar_chart_samples", "radar_section_rankings", "radar_section_curves",
                                              "radar_manage_topic", "radar_pin_work", "radar_ingest_metrics", "radar_run_sample",
-                                             "radar_schedule_status", "radar_auth_status"})
+                                             "radar_schedule_status", "radar_auth_status", "radar_bili_topics", "radar_bili_terms"})
                 self.assertNotIn("ctx", tools["radar_traffic_summary"].inputSchema["properties"])
 
                 async def call(tool, **arguments):
@@ -39,6 +39,12 @@ class TrackerMCPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(secret, result.model_dump_json())
                     return result.structuredContent
 
+                self.assertTrue(tools["radar_bili_terms"].annotations.readOnlyHint)
+                terms = await call("bili_terms", keyword="GPT", limit=5)
+                self.assertEqual(terms["counts"], {"candidates": 0, "verified": 0})
+                self.assertFalse(terms["affects_ranking"])
+                self.assertTrue(tools["radar_bili_topics"].annotations.readOnlyHint)
+                self.assertEqual((await call("bili_topics", platform_topic_id=3957))["uncached_ids"], [3957])
                 self.assertEqual((await call("chart_samples"))["boards"], [])
                 board = await call("section_rankings", refresh=False)
                 self.assertEqual(board["sections"], [])

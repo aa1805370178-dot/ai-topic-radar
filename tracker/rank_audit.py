@@ -116,15 +116,9 @@ def audit(data, repeats=30, seed=42, reference=None, labels=None):
         report = {k: row[k] for k in ("reference_id", "hours", "matched_count", "sample_count", "reason")}
         if labels is not None:
             report["membership"] = membership_quality(row, labels)
-        for mode in ("discount", "projection", "multi_projection"):
-            def select(r):
-                return r if mode == "discount" else r[mode]
-            base = select(row)
-            ranks = [select(t[period])["rank"] for t in trials]
-            valid = [rank for rank in ranks if rank is not None]
-            report[mode] = {"rank": base["rank"], "score": base["score"], "candidates": base["candidate_count"],
-                            "valid_trials": len(valid), "min_median_max": [min(valid), median(valid), max(valid)]
-                            if valid else None}
+        valid = [t[period]["rank"] for t in trials if t[period]["rank"] is not None]
+        report.update(rank=row["rank"], score=row["score"], candidates=row["candidate_count"],
+                      valid_trials=len(valid), min_median_max=[min(valid), median(valid), max(valid)] if valid else None)
         if row["rank"]:
             comparisons = [agreement(row["raw_scores"], t[period]["raw_scores"]) for t in trials if t[period]["rank"]]
             report["subsample_medians"] = {}
@@ -137,10 +131,8 @@ def audit(data, repeats=30, seed=42, reference=None, labels=None):
                     raise ValueError("参照的窗口或计分方式不一致")
                 report["reference_agreement"] = agreement(row["raw_scores"], other[period]["raw_scores"])
                 report["shared_videos"] = len(set(row["scope"]) & set(other[period]["scope"]))
-                for mode in ("discount", "projection", "multi_projection"):
-                    ref = other[period] if mode == "discount" else other[period][mode]
-                    rank = report[mode]["rank"]
-                    report[mode]["absolute_gap"] = abs(rank - ref["rank"]) if rank and ref["rank"] else None
+                ref = other[period]["rank"]
+                report["absolute_gap"] = abs(row["rank"] - ref) if ref else None
         output[period] = report
     return output
 

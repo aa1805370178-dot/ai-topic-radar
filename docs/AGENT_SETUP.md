@@ -1,6 +1,6 @@
 # 面向 Agent 的接入指南
 
-用 `radar_platform_trends(platform="B站", topic_id=1, sort_by="heat")` 按任务查询。取返回的 event_id 调用 `radar_event_history`，读取事件分裂、合并、复现和每轮成员。可用 `at` 指定历史截止时间。DSH 通过 tools 和 skills 同时注册工具与技能。
+先用 `radar_platform_trends(platform="B站")` 看同榜变化。可传 keyword 和 facet 过滤，详见[作品与标签筛选](BOARD_INDEX.md)。MCP 另可用 `radar_bili_topics(bv="BV19RC1z5EYf")` 查看作品标签类型与活动任务，或传 `platform_topic_id=3957` 读取本地话题互动历史。用 `radar_platform_trends(platform="B站", topic_id=1, sort_by="heat")` 按任务查询。取返回的 event_id 调用 `radar_event_history`，读取事件分裂、合并、复现和每轮成员。可用 `at` 指定历史截止时间。DSH 通过 tools 和 skills 同时注册工具与技能。
 
 先按项目首页安装 L1 基础看板。L2 可直接在面板调用已安装并登录的 CLI，L3 可将雷达工具和技能添加到 Agent 工作区。下面的 `C:/tools/ai-topic-radar` 与 `/home/you/ai-topic-radar` 是示例绝对路径，请替换为实际项目位置。Windows 使用 `.venv/Scripts/python.exe`，macOS / Linux 使用 `.venv/bin/python`。
 
@@ -22,8 +22,8 @@ Windows 安装后打开桌面的「热点雷达插件」。源码版运行 `pyth
 | --- | --- |
 | 话题整体热度 | 查 24 小时摘要的 `topic_heat.current` 和 `topic_heat.day`。index 是各平台有效小时均值的等权平均，platforms 按时段累计指数排名。比较时说明实际观测小时数。单条作品的当前排名和最高排名见 `board_report` 中的 `current_leader` 和 `peak_leader`，两者可能是不同作品。 |
 | 昨天谁登顶 | 用 `radar_topic_boards(topic_id=1, period="24h")` 查滚动 24 小时。需要自然日时另取覆盖该日的窗口和带时间的榜单原始点。按 platform 和 board 分开写，按 best_at 报时间。has_more 时调 offset 翻页，每榜独立计数。 |
-| 关键词话题在全站排第几 | `radar_agent_summary(topic_id=..., period="24h")` 中的 `topics[].site_ranks.current/day` 分列综合和各平台。rank 是参照降权，projection.rank 是话题折算，分别配套自己的 candidate_count、reason。给出 matched_count、sample_count、coverage 和两种名次差。B站主行为榜单视频，uploads 是新投稿独立对照，其余平台为公开热词。全站准确率未知。无名次时说明原因，不用作品榜位补缺。跨平台覆盖或 basis 不同时不要分析升降。 |
-| B站热门与全站榜如何区分 | `position_kind=list_position` 是综合热门列表中的第几条，原始 board 名保留为「热门榜」，不计为排行榜第一。对比时先核对视频链接和采样时间。 |
+| 关键词话题在全站排第几 | `radar_agent_summary(topic_id=..., period="24h")` 中的 `topics[].site_ranks.current/day` 分列综合和各平台。给出 rank、candidate_count、matched_count、sample_count 和 coverage，缺失时读 reason。B站主行合并全站榜与分区榜，national 只用全站榜，uploads 是新投稿独立对照，其余平台为公开热词。全站准确率未知。无名次时说明原因，不用作品榜位补缺。跨平台覆盖或 basis 不同时不要分析升降。 |
+| B站热门与全站榜如何区分 | `position_kind=list_position` 是综合热门列表中的第几条，区分「综合热门·登录请求」「综合热门·访客」与旧「热门榜」。当 rank_eligible 为 false 时不要计作登顶。current_leader.national_position 给出同轮同一视频在全站榜的位置，null 表示该榜未见，缺少字段表示无同轮对照。未指定榜名时查看 feed_comparison 和 collection 了解整表重合度与各采集任务状态。 |
 | 此刻是否还在榜 | 先看 latest_ts 和 stale，再看 latest_rank。末次未见、部分榜单截取和平台缺采样都不能推断真实跌出。 |
 | 如何核对某一条榜单 | 先用 `radar_chart_samples(platform="B站")` 查看 boards，再指定同一平台和榜名，例如 `board="分区榜·游戏"`。按 has_more 和 offset 翻页。distinct_count 是 24 小时累计去重数。latest_count 是末次观测数。微博镜像用读取时间，榜单可能长时间未更新。 |
 | 哪个分区更热 | `radar_section_rankings` 是各有效平台样本内的榜位加权占比。核对 sources、inferred_count、unclassified_count、platform_shares_pct 和 examples_truncated。总榜分数受可用平台变化影响。 |

@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from fastapi.testclient import TestClient
 
@@ -51,11 +51,11 @@ class SectionTests(unittest.TestCase):
         data = sections.rankings(self.db, self.now)
         self.assertEqual(data["item_count"], 2)
         source = next(s for s in data["sources"] if s["platform"] == "B站")
-        self.assertEqual(source["board_counts"], {"综合排行榜": 2, "热门榜": 1})
+        self.assertEqual(source["board_counts"], {"综合排行榜": 2})
         games = next(s for s in data["sections"] if s["section"] == "游戏")
-        self.assertEqual(games["score"], 50)
-        self.assertEqual(games["items"][0]["ranks"], {"综合排行榜": 2, "热门榜": 1})
-        self.assertEqual(sections.curves(self.db, self.now, "游戏", "", "24h")["series"]["B站"][0]["value"], 50)
+        self.assertAlmostEqual(games["score"], 38.69, places=2)
+        self.assertEqual(games["items"][0]["ranks"], {"综合排行榜": 2})
+        self.assertEqual(sections.curves(self.db, self.now, "游戏", "", "24h")["series"]["B站"][0]["value"], 38.69)
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM board_snapshots").fetchone()[0], 3)
         for responses in ([OSError(), {"list": [film]}], [{"list": [film]}, OSError()]):
@@ -90,6 +90,259 @@ class SectionTests(unittest.TestCase):
         charts = [("分区榜·影视", "ranking/v2", {}), ("分区榜·游戏", "ranking/v2", {})]
         entries = adapter._charts(self.now, "public", charts, extended=True)
         self.assertEqual([entry.board for entry in entries], ["分区榜·游戏"])
+
+    def test_partition_priority_diagnostics_and_stop_on_block(self):
+        from unittest.mock import patch
+        adapter = object.__new__(Bilibili)
+        recent = {"pubdate": self.now - HOUR, "title": "新", "bvid": "BV1234567890"}
+        adapter._web = Mock(side_effect=[OSError(), {"list": [recent]}, Unavailable(blocked=True)])
+        with patch("tracker.adapters.bilibili.time.sleep"):
+            rows = adapter.partition_boards(self.now, {"分区榜·影视": self.now-100})
+        self.assertEqual(rows[0].board, "分区榜·音乐")
+        self.assertEqual(adapter._web.call_count, 3)
+        log = adapter.partition_log
+        self.assertEqual(log["分区榜·影视"]["status"], "skipped")
+        self.assertEqual(log["分区榜·娱乐"]["status"], "network")
+        self.assertEqual(log["分区榜·音乐"]["status"], "partial")
+        self.assertEqual(log["分区榜·舞蹈"]["status"], "blocked")
+
+    def test_partial_round_keeps_initial_chart_and_survives_new_scheduler(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from contextlib import nullcontext
+        from tracker.adapters.base import MetricPoint
+        video = BoardEntry("B站", self.now, "样本", 1, board="综合排行榜",
+                           url="https://www.bilibili.com/video/BV1234567890",
+                           metrics=MetricPoint(views=10), published=self.now-1000)
+        adapter = object.__new__(Bilibili)
+        adapter.blocked = set()
+        adapter.collect = Mock(return_value=Collection([video], "public", (), True))
+        adapter._web = Mock(side_effect=Unavailable(blocked=True))
+        adapter.recent_uploads = Mock()
+        other = Mock()
+        other.collect.return_value = Collection([], "public", (), False)
+        scheduler = SimpleNamespace(db=self.db, partition_attempt={}, vault=Mock(), browser=None,
+                                    board_fetch=lambda t: {},
+                                    adapter_factory=lambda name,*_: nullcontext(adapter if name=="B站" else other))
+        scheduler.vault.redactor.return_value = str
+        with patch("tracker.adapters.bilibili.time.sleep"):
+            sections.refresh(scheduler, self.now)
+            self.assertEqual(scheduler.partition_attempt["status"], "blocked")
+            scheduler.partition_attempt = {}
+            sections.refresh(scheduler, self.now+400)
+        self.assertEqual(scheduler.partition_attempt["status"], "blocked")
+        self.assertEqual(scheduler.next_partition_at, self.now+HOUR)
+        adapter._web.assert_called_once()
+        adapter.recent_uploads.assert_not_called()
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM bili_reference").fetchone()[0], 1)
+
+    def _shared_scheduler(self):
+        from tracker.scheduler import Scheduler
+        scheduler = Scheduler(self.db, Mock(), None)
+        self.addCleanup(scheduler.stop)
+        scheduler.vault.redactor.return_value = str
+        return scheduler
+
+    def _shared_adapter(self):
+        adapter = object.__new__(Bilibili)
+        adapter.blocked = set()
+        adapter.cookie = None
+        adapter.browser_page = None
+        adapter.partition_boards = Mock(return_value=[])
+        adapter.recent_uploads = Mock(return_value=[])
+        adapter._web = Mock(side_effect=lambda path, *_: {"list": [
+            {"title": "GPT 测试", "bvid": "BV1234567890", "stat": {"view": 30},
+             "pubdate": self.now-600}] if path == "ranking/v2" else []})
+        return adapter
+
+    def test_bili_panel_subscription_and_public_discovery_share_one_snapshot(self):
+        from threading import Event
+        from unittest.mock import patch
+        adapter = self._shared_adapter()
+        panel, worker = self._shared_scheduler(), self._shared_scheduler()
+        sections.bili_boards(panel, adapter, self.now, str)
+        topic = self.db.create_topic(name="模型", keywords=["GPT"], platforms=["B站"])
+        with patch("tracker.scheduler.now_ts", return_value=self.now+1200):
+            worker._board(topic, "B站", adapter, Event(), str)
+        self.assertEqual(adapter.discover(topic, "public"), [])
+        self.assertEqual(sum(call.args[0] == "ranking/v2" for call in adapter._web.call_args_list), 1)
+        with self.db.connect() as conn:
+            for table in ("section_samples", "board_snapshots", "bili_reference", "bili_chart_attempts"):
+                self.assertEqual([r[0] for r in conn.execute(f"SELECT ts FROM {table}")], [self.now])
+            self.assertEqual(conn.execute("SELECT count(*) FROM work_metrics").fetchone()[0], 0)
+        self.assertEqual(worker.bili_attempt["scope"], "hourly")
+
+    def test_bili_throttle_foreground_does_not_delay_hourly_sampling(self):
+        scheduler, adapter = self._shared_scheduler(), self._shared_adapter()
+        for offset in [0, 300, 900, 1900, 2850, HOUR]:
+            sections.bili_boards(scheduler, adapter, self.now+offset, str)
+        self.assertEqual(adapter.partition_boards.call_count, 2)
+        with self.db.connect() as conn:
+            self.assertEqual([r[0]-self.now for r in conn.execute("SELECT ts FROM section_samples ORDER BY ts")],
+                             [0, 900, 1900, HOUR])
+            self.assertEqual(conn.execute("SELECT count(*) FROM bili_reference").fetchone()[0], 2)
+
+    def test_bili_ranking_page_is_request_local_and_public(self):
+        from unittest.mock import patch
+        vault = Mock()
+        vault.credentials.return_value = {"cookie": "private"}
+        with Bilibili(vault, None) as adapter, patch.object(adapter.session, "request") as request:
+            response = request.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [b'{"code":0,"data":{"list":[]}}']
+            for rid, page in ((0, "all"), (1001, "cinephile")):
+                adapter._web("ranking/v2", {"rid": rid})
+                self.assertEqual(request.call_args.kwargs["headers"],
+                                 {"Referer": "https://www.bilibili.com/v/popular/rank/" + page})
+            adapter._web("popular")
+            self.assertEqual(request.call_args.kwargs["headers"], {"Referer": adapter.home})
+
+    def test_rank_tabs_fetch_each_rid_once_and_only_accept_expected_responses(self):
+        from tracker.adapters.bilibili import ranking_rid, RANK_PAGES, PARTITIONS
+        self.assertEqual(set(RANK_PAGES), set(PARTITIONS) | {0})
+        adapter = object.__new__(Bilibili)
+        adapter.rank_requested = set()
+        adapter.rank_display = {}
+        adapter.rank_expected = 0
+        def visit(rid):
+            route = Mock()
+            route.request.url = adapter.api + "ranking/v2?type=all&rid=" + str(rid)
+            adapter._route_rank(route)
+            return route
+        visit(0).continue_.assert_called_once()
+        visit(0).abort.assert_called_once()
+        adapter.rank_display = {0: b'{"code":0}'}
+        adapter.rank_expected = 1003
+        previous = visit(0)
+        previous.fulfill.assert_called_once()
+        previous.continue_.assert_not_called()
+        visit(1001).abort.assert_called_once()
+        visit(1003).continue_.assert_called_once()
+        self.assertEqual(adapter.rank_requested, {0, 1003})
+        self.assertIsNone(ranking_rid("https://other.example/x/web-interface/ranking/v2?rid=0"))
+        self.assertIsNone(ranking_rid(adapter.api + "ranking/v2"))
+        self.assertIsNone(ranking_rid(adapter.api + "popular?rid=1003"))
+
+    def test_browser_denial_does_not_fall_through_to_direct_or_resample_credentials(self):
+        vault = Mock()
+        vault.credentials.return_value = {"cookie": "private"}
+        with Bilibili(vault, None) as adapter:
+            adapter.http = Mock()
+            adapter.rank_page = MagicMock()
+            adapter.rank_requested = set()
+            adapter.rank_display = {}
+            adapter.rank_page.url = "about:blank"
+            response = adapter.rank_page.expect_response.return_value.__enter__.return_value.value
+            response.status = 200
+            response.headers = {}
+            response.body.return_value = b'{"code":-352,"data":{"v_voucher":"private"}}'
+            result = adapter.collect("board", self.now)
+            self.assertFalse(result.items)
+            adapter.http.assert_not_called()
+            self.assertTrue(adapter.chart_errors[0]["voucher_present"])
+            self.assertNotIn("private", str(adapter.chart_errors))
+            self.assertFalse(adapter.rank_display)
+
+    def test_operator_reschedule_is_claimed_once_and_visible_to_other_workers(self):
+        from unittest.mock import patch
+        worker, other = self._shared_scheduler(), self._shared_scheduler()
+        adapter = self._shared_adapter()
+        adapter._web.side_effect = Unavailable(blocked=True)
+        sections.bili_boards(worker, adapter, self.now, str)
+        ok = self._shared_adapter()
+        with self.assertRaises(ValueError):
+            sections.bili_boards(other, ok, self.now+60, str, retry_of=self.now)
+        ok._web.assert_not_called()
+        when = self.now + 1800
+        sections.bili_boards(other, ok, when, str, retry_of=self.now)
+        ok.partition_boards.assert_called_once()
+        with self.assertRaises(ValueError):
+            sections.bili_boards(worker, adapter, when+60, str, retry_of=self.now)
+        with patch("tracker.scheduler.os_schedule", return_value={}):
+            self.assertEqual(worker.schedule_status()["partition_attempt"]["ts"], when)
+        self.assertEqual(sections.refresh_policy(worker)["bili_attempt"]["retry_of"], self.now)
+        sections.bili_boards(worker, adapter, self.now+HOUR, str, subscription=True)
+        adapter._web.assert_called_once()
+        with self.db.connect() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT ts FROM bili_reference")], [when])
+
+    def test_bili_block_only_records_voucher_presence_and_stops_the_batch(self):
+        from unittest.mock import patch
+        import json
+        scheduler = self._shared_scheduler()
+        for index, (body, header) in enumerate([(True, False), (False, True), (False, False)]):
+            vault = Mock()
+            vault.credentials.return_value = {}
+            with Bilibili(vault, None) as adapter, patch.object(adapter.session, "request") as request:
+                response = request.return_value.__enter__.return_value
+                response.status_code = 200
+                response.headers = {"x-bili-gaia-vvoucher": "header-private"} if header else {}
+                payload = {"v_voucher": "body-private"} if body else None
+                response.iter_content.return_value = [json.dumps({"code": -352, "data": payload}).encode()]
+                sections.bili_boards(scheduler, adapter, self.now + index * HOUR, str)
+                request.assert_called_once()
+                self.assertEqual(scheduler.bili_attempt["status"], "blocked")
+                self.assertIs(scheduler.bili_attempt["errors"][0]["voucher_present"], body or header)
+        with self.db.connect() as conn:
+            saved = [r[0] for r in conn.execute("SELECT result FROM bili_chart_attempts")]
+        self.assertEqual(len(saved), 3)
+        self.assertNotIn("private", str(saved))
+
+    def test_bili_cooldown_shared_across_restart_with_safe_error_codes(self):
+        scheduler, adapter = self._shared_scheduler(), self._shared_adapter()
+        sections.bili_boards(scheduler, adapter, self.now, str)
+        del adapter._web
+        adapter.http = Mock(return_value={"code": -352, "message": "private"})
+        sections.bili_boards(scheduler, adapter, self.now+900, str)
+        worker = self._shared_scheduler()
+        unused = self._shared_adapter()
+        cached = sections.bili_boards(worker, unused, self.now+1200, str, subscription=True)
+        self.assertEqual([row.ts for row in cached.items], [self.now])
+        held = sections.bili_boards(worker, unused, self.now+HOUR, str, subscription=True)
+        self.assertFalse(held.items)
+        unused._web.assert_not_called()
+        self.assertEqual(worker.bili_attempt["errors"][0]["code"], -352)
+        self.assertNotIn("private", str(worker.bili_attempt))
+        self.assertEqual(worker.next_partition_at, self.now+900+HOUR)
+        self.assertEqual(worker.partition_attempt["ts"], self.now)
+        sections.bili_boards(worker, unused, worker.next_partition_at, str)
+        unused.partition_boards.assert_called_once()
+
+    def test_bili_concurrent_claim_and_http_diagnostics(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        first, second = self._shared_scheduler(), self._shared_scheduler()
+        a, b = self._shared_adapter(), self._shared_adapter()
+        entered, release = Event(), Event()
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            raise Unavailable("HTTP 429", blocked=True)
+
+        del a._web
+        a.http = slow
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(sections.bili_boards, first, a, self.now, str, subscription=True)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertFalse(sections.bili_boards(second, b, self.now, str).items)
+                b._web.assert_not_called()
+            finally:
+                release.set()
+            pending.result()
+        self.assertEqual(first.bili_attempt["errors"][0]["http"], 429)
+        self.assertEqual(first.bili_attempt["status"], "blocked")
+        a.partition_boards.assert_not_called()
+
+    def test_partition_budget_is_visible(self):
+        from unittest.mock import patch
+        adapter = object.__new__(Bilibili)
+        with patch("tracker.adapters.bilibili.time.monotonic", side_effect=[0,19]):
+            self.assertEqual(adapter.partition_boards(self.now), [])
+        self.assertEqual(adapter.partition_log["分区榜·影视"]["status"], "budget")
+        self.assertEqual(adapter.partition_log["分区榜·游戏"]["status"], "skipped")
 
     def test_day_view_has_separate_latest_and_best_with_pagination(self):
         self.db.save_boards([BoardEntry("小红书", self.now-25*HOUR, "已过期", 1),

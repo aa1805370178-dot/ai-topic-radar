@@ -63,8 +63,7 @@ def collect(conn, now, previous, redact):
     for window in ("current", "day"):
         row = next(r for r in ranks[window] if r["platform"] == "B站")
         boards[window] = {k: row[k] for k in ("rank", "candidate_count", "sample_count", "matched_count", "hours")}
-        boards[window].update(projection=row["projection"]["rank"],
-                              basis=next((c["basis"] for c in row["coverage"] if c["platform"] == "B站"), None))
+        boards[window].update(basis=next((c["basis"] for c in row["coverage"] if c["platform"] == "B站"), None))
     leads = [compact(r, redact) for r in rows.values() if r["event_id"] not in focus
              and r["metrics"]["heat"] and r["last_revisit"] > end-HOUR][:3]
     return {"generated_at": now, "end": end, "run_id": trends["run_id"], "ranks": boards,
@@ -158,7 +157,7 @@ def render(doc, previous):
     for key, label in (("current", "当前"), ("day", "近 24 小时")):
         r = doc["ranks"][key]
         basis = {"mean": "发布以来均速", "delta": "回访增量"}.get(r["basis"], "暂无")
-        lines.append(f'- {label} · 参照降权 {fmt(r["rank"])}，单簇折算 {fmt(r["projection"])}，'
+        lines.append(f'- {label} · 话题排名 {fmt(r["rank"])}，'
                      f'候选 {r["candidate_count"]}，命中 {r["matched_count"]}/{r["sample_count"]}，'
                      f'覆盖 {r["hours"]} 小时，{basis}。')
     return "\n".join(lines) + "\n"

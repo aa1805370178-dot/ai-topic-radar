@@ -61,6 +61,39 @@ class EstimateTests(unittest.TestCase):
             self.assertEqual(result["current"], summary["current"])
             self.assertEqual(client.get("/api/topics/333/site-ranks").status_code, 404)
 
+    def test_topic_flow_filters_before_limit_and_keeps_public_chart_and_revisits_separate(self):
+        from tracker.sections import cache_boards
+        topic_id = self.topic["id"]
+        with self.db.connect(write=True) as conn:
+            for ts, order in [(self.now-3*HOUR, [0,1,2,3,4,5,8,6]), (self.now, range(8))]:
+                cache_boards(conn, [
+                    BoardEntry("B站", ts, {5:"甲方排除", 6:"甲方", 7:"短片"}.get(i, f"其他{i}"), rank,
+                               board="综合排行榜", url=f"https://www.bilibili.com/video/BV{i:010}",
+                               tags=("乙方",) if i == 7 else ())
+                    for rank, i in enumerate(order, 1)])
+        self.db.log_run(topic_id, "B站", "resample", "cookie", self.now-60, True, 4, 3, "", "")
+        self.db.log_run(topic_id, "B站", "board", "public", self.now, False, 0, 0, "", "")
+        with TestClient(create_app(self.db.path, autostart=False), base_url="http://127.0.0.1") as client:
+            path = f"/api/topics/{topic_id}/site-ranks"
+            result = client.get(path).json()
+            flow, = result["flow"]
+            self.assertEqual((flow["sample_count"], flow["matched"]["count"]), (8, 2))
+            self.assertEqual([(x["title"], x["matched_by"]) for x in flow["current"]],
+                             [("甲方", ["title"]), ("短片", ["tag"])])
+            self.assertEqual([x["matched_keywords"] for x in flow["current"]],
+                             [{"title": ["甲方"], "tag": []}, {"title": [], "tag": ["乙方"]}])
+            self.assertEqual([(x["prior_rank"], x["rank"]) for x in flow["rising"]], [(8, 7)])
+            self.assertEqual([x["title"] for x in flow["new_entries"]], ["短片"])
+            self.assertEqual(result["bili_resample"]["items_sampled"], 3)
+            public = client.get("/api/agent/platform-trends", params={"platform":"B站"}).json()
+            self.assertEqual(public["matched"]["count"], 8)
+            self.assertEqual(public["current"][0]["title"], "其他0")
+            other = self.db.create_topic(name="其他话题", keywords=["无命中"], platforms=["B站"])
+            empty = client.get(f'/api/topics/{other["id"]}/site-ranks').json()
+            self.assertIsNone(empty["bili_resample"])
+            for name in ("rising", "new_entries", "current"):
+                self.assertEqual(empty["flow"][0][name], [])
+
     def test_no_peers_and_no_match(self):
         self.sample(self.now, [9, 9])
         self.assertEqual(self.ranks()["current"][1]["reason"], "insufficient_peers")
@@ -70,18 +103,17 @@ class EstimateTests(unittest.TestCase):
         self.assertEqual(self.ranks()["current"][1]["reason"], "insufficient_matches")
 
 
-    def test_cluster_is_independent_and_both_experiments_show_the_same_denominator(self):
+    def test_cluster_is_independent_and_agent_gets_one_rank(self):
         self.sample(self.now, [9, 9, 20, 20, 5, 5, 500, 10000])
         first = self.ranks()["current"][1]
-        self.assertEqual(first["projection"]["reason"], "no_attachment")
+        self.assertFalse({"projection","multi_projection","experiment","rank_gap"} & first.keys())
         self.topic["keywords"] = ["音乐", "乙方"]
         other = self.ranks()["current"][1]
         self.assertEqual(first["reference_id"], other["reference_id"])
         self.assertEqual(first["grouped_count"], other["grouped_count"])
         self.assertEqual(other["attachments"][0]["shared"], 2)
         self.assertAlmostEqual(other["attachments"][0]["coefficient"], 2**-.5)
-        self.assertAlmostEqual(other["projection"]["score"], other["score"] * 2**-.5, places=6)
-        self.assertEqual(other["candidate_count"], other["projection"]["candidate_count"])
+        self.assertAlmostEqual(other["attachments"][0]["adjusted_score"], other["attachments"][0]["score"] * (1-2**-.5), places=6)
         self.assertEqual(first["uploads"]["sample_count"], 1)  # Same BV on both frames.
         self.assertEqual(first["sample_count"], 8)
 
@@ -91,7 +123,7 @@ class EstimateTests(unittest.TestCase):
         row = self.ranks()["current"][1]
         self.assertEqual(row["attachments"][0]["coefficient"], 1)
         self.assertEqual(row["attachments"][0]["adjusted_score"], 0)
-        self.assertEqual(row["projection"]["score"], row["score"])
+        self.assertNotIn("projection", row)
         self.assertEqual(row["reason"], "insufficient_peers")
 
     def test_hour_boundary_and_rollback(self):
@@ -212,12 +244,12 @@ class IndependentTests(unittest.TestCase):
         a, b, c = ("B站", 1), ("B站", 2), ("B站", 3)
         names = {a: "命中", b: "排除", c: "相似"}
         links = {digest("命中"): {digest("排除"): .99, digest("相似"): .9}}
-        edges = similarities(names, {a}, links, {"exclude": ["排除"]})
+        edges = similarities(names, {a}, links, {b})
         self.assertNotIn(b, edges)
         coef, common, soft = attachment({a}, {b, c}, edges)
         self.assertAlmostEqual(coef, .5 / 2**.5)
         self.assertEqual((common, soft), (0, 1))
-        edges = similarities(names, {a}, links, {"exclude": []})
+        edges = similarities(names, {a}, links, set())
         self.assertEqual(attachment({a}, {b, c}, edges)[2], 1)
         self.assertEqual(attachment({a}, {a, b, c}, edges)[2], 0)
 

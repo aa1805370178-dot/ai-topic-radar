@@ -309,11 +309,31 @@ class TrackerVaultTests(unittest.TestCase):
             self.wait_for_browser(manager, "微博", "saved")
             chromium.connect_over_cdp.assert_called_once_with(f"http://127.0.0.1:{port}", timeout=1000)
             manager.close()
-        self.assertEqual(self.vault.credentials("微博")["cookie"], "SUB=session-private; SCF=second-private")
+        self.assertEqual(self.vault.credentials("微博")["cookie_by_host"],
+                         {"weibo.com": "SUB=session-private", "m.weibo.cn": "SCF=second-private"})
         self.assertTrue(self.vault.status("微博")["verified_ok"])
         with patch("tracker.vault.browser_context") as launch:
             with manager.collecting("微博"):
                 launch.assert_called_once_with(profile, headless=True)
+
+    def test_weibo_requests_are_domain_scoped_and_manual_replacement_clears_scopes(self):
+        self.vault._save_cookies("微博", [(".weibo.com", "SUB", "desktop-private"),
+                                        (".weibo.cn", "SUB", "mobile-private")], "playwright")
+        with Weibo(self.vault, None) as adapter, patch.object(adapter.session, "request") as request:
+            response = request.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [b"{}"]
+            for host, value in [("weibo.com", "desktop-private"), ("m.weibo.cn", "mobile-private")]:
+                adapter.http("https://"+host+"/", credential="cookie")
+                self.assertEqual(request.call_args.kwargs["headers"]["Cookie"], "SUB="+value)
+                self.assertEqual(self.vault.redactor()(value), "***")
+            with self.assertRaises(Unavailable):
+                adapter.http("https://example.org/", credential="cookie")
+            adapter.http("https://example.org/")
+            self.assertNotIn("Cookie", request.call_args.kwargs["headers"])
+        self.assertNotIn("private", str(self.vault.status("微博")))
+        self.vault.save("微博", {"cookie": "SUB=replaced"})
+        self.assertNotIn("cookie_by_host", self.vault.credentials("微博"))
 
     def test_windows_browser_cleanup_kills_stalled_process_tree(self):
         from tracker.vault import stop_windows_browser

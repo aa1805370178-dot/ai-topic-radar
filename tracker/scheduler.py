@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -14,12 +15,14 @@ from itertools import zip_longest
 import requests
 
 from .adapters import get_adapter
+from .adapters.bilibili import Bilibili
 from .adapters.base import Unavailable
 from .adapters.public_boards import fetch_public_boards
 from .analytics import aggregate_topic, matches, topic_max_gap
+from .board_sources import ACCOUNT, GUEST, NATIONAL, eligible
 from .clustering import ClusteringBusy, ClusteringUnavailable, ZeroCostTopicEngine
 from .db import DAY, HOUR, now_ts
-from .sections import BACKGROUND_INTERVAL, CHECK_INTERVAL
+from .sections import BACKGROUND_INTERVAL, CHECK_INTERVAL, bili_attempts, bili_boards
 from .vault import VaultError
 
 WINDOWS_TASK = "Lux-AI-Topic-Radar-Tracker"
@@ -85,11 +88,19 @@ class Scheduler:
         self.lock = threading.RLock()
         self.board_lock = threading.Lock()
         self.section_lock = threading.Lock()
+        self.bili_lock = threading.Lock()
+        self.bili_attempt = {}
         self.sections_checked = 0
+        self.next_partition_at = 0
+        self.partition_attempt = {}
         self.history_lock = threading.Lock()
         self.history_ready = False
         self.section_task = None
         self.board_cluster_task = None
+        self.tag_task = None
+        self.tag_checked = 0
+        self.tag_status = {}
+        self.tag_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="board-tags")
         self.board_cache = (0, {})
         self.stop_event = threading.Event()
         self.clock_stop = threading.Event()
@@ -116,16 +127,61 @@ class Scheduler:
 
         with self.section_lock:
             now = now_ts()
-            if now - self.sections_checked >= CHECK_INTERVAL:
+            if now - self.sections_checked >= CHECK_INTERVAL or now >= self.next_partition_at:
                 refresh(self, now)
                 self.sections_checked = now_ts()
-                if self.thread is not None:
-                    with self.db.connect() as conn:
-                        enabled = conn.execute("SELECT 1 FROM section_groups WHERE id=1").fetchone()
-                    if enabled or self.board_cluster_task is not None:
-                        from .board_clusters import view
-                        if view(self.db, limit=0)["status"] != "ready":
-                            self.group_boards()
+                self._after_boards(now)
+
+    def _after_boards(self, now):
+        if self.thread is not None:
+            with self.db.connect() as conn:
+                enabled = conn.execute("SELECT 1 FROM section_groups WHERE id=1").fetchone()
+                fresh = conn.execute("SELECT 1 FROM bili_reference WHERE ts=?", (now,)).fetchone()
+            blocked = self.bili_attempt.get("status") in ("blocked", "running") or self.bili_attempt.get("uploads_blocked")
+            if (fresh or now - self.tag_checked >= HOUR) and not blocked:
+                self._queue_tags(now)
+            if fresh or enabled or self.board_cluster_task is not None:
+                from .board_clusters import view
+                if fresh or view(self.db, limit=0)["status"] != "ready":
+                    self.group_boards()
+
+    def queue_board_terms(self, stamp):
+        # The reference is committed first. A vocabulary failure cannot roll back rankings.
+        if not self.stop_event.is_set():
+            self.maintenance_pool.submit(self._collect_board_terms, stamp)
+
+    def _collect_board_terms(self, stamp):
+        from .board_terms import collect
+        try:
+            collect(self.db, stamp)
+        except Exception as exc:
+            logger.warning("榜单词库更新失败 (%s)", type(exc).__name__)
+
+    def _queue_tags(self, now):
+        with self.lock:
+            if self.stop_event.is_set() or self.tag_checked == now or (self.tag_task and not self.tag_task.done()):
+                return
+            if self.tag_status.get("status") in ("blocked", "unavailable") and now-self.tag_checked < HOUR:
+                return
+            self.tag_checked = now
+            self.tag_status = {"status": "queued", "started_at": now}
+            self.tag_task = self.tag_pool.submit(self._collect_tags)
+
+    def _collect_tags(self):
+        from .board_tags import collect
+
+        def progress(info):
+            with self.lock:
+                self.tag_status = info
+
+        try:
+            with self.adapter_factory("B站", self.vault, self.browser) as adapter:
+                result = collect(self.db, adapter, self.vault.redactor(), self.stop_event, progress)
+        except Exception as exc:
+            logger.warning("榜单标签采集异常 (%s)", type(exc).__name__)
+            result = self.tag_status | {"status": "unavailable", "started_at": self.tag_checked,
+                                        "error": type(exc).__name__}
+        progress(result)
 
     def group_boards(self):
         from .board_clusters import compute
@@ -140,7 +196,7 @@ class Scheduler:
             try:
                 self.schedule_maintenance()
                 self.trigger_all(force=False)
-                if (now_ts() - self.sections_checked >= BACKGROUND_INTERVAL
+                if ((now_ts() - self.sections_checked >= BACKGROUND_INTERVAL or now_ts() >= self.next_partition_at)
                         and (self.section_task is None or self.section_task.done())
                         and (self.sections_checked or any(t["status"] == "active" for t in self.db.topics()))):
                     self.section_task = self.maintenance_pool.submit(self.refresh_sections)
@@ -164,6 +220,7 @@ class Scheduler:
         self.pool.shutdown(wait=True)
         self.cluster_pool.shutdown(wait=True)
         self.maintenance_pool.shutdown(wait=True)
+        self.tag_pool.shutdown(wait=True)
 
     def schedule_maintenance(self):
         with self.lock:
@@ -215,6 +272,7 @@ class Scheduler:
         now = now_ts()
         known = {task["topic_id"] for task in state["active_tasks"]}
         with self.db.connect() as conn:
+            latest, hourly = bili_attempts(conn)
             leases = conn.execute("SELECT topic_id,expires_at FROM tracker_schedule WHERE expires_at>?", (now,))
             state["active_tasks"].extend(dict(row) | {"state": "running", "source": "other_process"}
                                          for row in leases if row["topic_id"] not in known)
@@ -227,7 +285,8 @@ class Scheduler:
                    "next_due_at": (max(now, topic["last_sampled_at"] + 60 * topic["interval_minutes"])
                                    if topic["status"] == "active" else None)}
                   for topic in self.db.topics()]
-        return state | {"active_topics": sum(topic["status"] == "active" for topic in topics),
+        return state | {"bili_attempt": latest, "partition_attempt": hourly,
+                        "board_tags": dict(self.tag_status), "active_topics": sum(topic["status"] == "active" for topic in topics),
                         "topic_intervals": topics, "recent_runs": runs, "dashboard_url": DASHBOARD_URL,
                         "os_schedule": os_schedule()}
 
@@ -395,26 +454,51 @@ class Scheduler:
             redact = self.vault.redactor()
         except VaultError:
             redact = unchanged
+        def record_failure(stage, started, exc):
+            # Keep error details bounded. Exceptions can include sensitive request data.
+            reason = "平台采集异常"
+            if isinstance(exc, sqlite3.Error):
+                reason = "本地数据库写入失败" + ("，数据库繁忙" if getattr(exc, "sqlite_errorcode", 0)
+                                        in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "")
+            elif isinstance(exc, (requests.RequestException, OSError)):
+                reason = "来源连接失败"
+            self.db.log_run(topic["id"], platform, stage, "unavailable", started, False, 0, 0, "", reason)
+
+        stage = "board"
         try:
             with self.adapter_factory(platform, self.vault, self.browser) as adapter:
-                self._board(topic, platform, adapter, lost, redact)
+                try:
+                    self._board(topic, platform, adapter, lost, redact)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    record_failure(stage, start, exc)
+                self._check(lost)
+                stage, start = "resample", now_ts()
                 seen, sampled = self._resample(topic, platform, adapter, lost, redact)
                 found = 0
                 earliest = None
                 if topic["discover"]:
+                    stage, start = "discover", now_ts()
                     found, added, earliest = self._discover(topic, platform, adapter, seen, lost, redact)
                     sampled += added
                 return found, sampled, earliest
         except Cancelled:
             raise
-        except Exception:
-            self.db.log_run(topic["id"], platform, "resample", "unavailable", start, False, 0, 0, "", "平台采集异常")
+        except Exception as exc:
+            record_failure(stage, start, exc)
             return 0, 0, None
 
     def _board(self, topic, platform, adapter, lost, redact):
         started = now_ts()
         self._check(lost)
-        response = adapter.collect("board", started)
+        shared = isinstance(adapter, Bilibili)
+        if shared:
+            response = bili_boards(self, adapter, started, redact, subscription=True)
+            if response.adapter != "cache" and self.partition_attempt.get("ts") == started:
+                self._after_boards(started)
+        else:
+            response = adapter.collect("board", started)
         items, provider = response.items, response.adapter
         notes = list(response.notes)
         if not items and platform != "B站":
@@ -430,13 +514,31 @@ class Scheduler:
             notes.append(note)
             provider = "public_boards"
         self._check(lost)
-        if items:
-            self.db.save_boards([replace(item, title=redact(item.title), category=redact(item.category))
+        if shared:
+            adapter.national_titles = [item.title for item in items if item.board == NATIONAL]
+        if items and shared:
+            # A topic records the original observation, never a new section sample.
+            with self.db.connect(write=True) as conn:
+                self.db._store_boards(conn, items)
+        elif items:
+            self.db.save_boards([replace(item, title=redact(item.title), category=redact(item.category),
+                                         tags=tuple(redact(t) for t in item.tags))
                                  for item in items])
-        matched = sum(matches(item.title, topic) for item in items)
+        ranked = [r for r in items if eligible(platform, r.board)]
+        matched = sum(matches(item.title, topic) for item in ranked)
         if items:
-            notes.append(f"热榜命中 {matched}/{len(items)}")
-        self._log(topic["id"], platform, "board", started, provider, bool(items), matched, 0, notes)
+            notes.append(f"榜单命中 {matched}/{len(ranked)}")
+            counts = Counter(r.board for r in items)
+            notes.extend(f"{label} {n} 条" for label, n in counts.items())
+            if platform == "B站" and provider in ("public", "public+cookie"):
+                if NATIONAL not in counts:
+                    notes.append("全站榜缺失")
+                if GUEST not in counts:
+                    notes.append("访客列表缺失")
+                if provider == "public+cookie" and ACCOUNT not in counts:
+                    notes.append("登录请求列表缺失")
+                    provider = "public"
+        self._log(topic["id"], platform, "board", started, provider, bool(ranked), matched, 0, notes)
 
     def _resample(self, topic, platform, adapter, lost, redact):
         started = now_ts()

@@ -145,8 +145,9 @@ class EvidenceTests(unittest.TestCase):
         key = "BV1234567890"
         for t, count in zip(self.starts, (100, 110, 107)):
             row = {"id": key, "metrics": {"views": count}, "published": t-3600,
-                   "title": "Astra tools", "source": "热门榜"}
-            data = [row, dict(row, id="BV1234567891", source="新投稿"), dict(row, id="BV1234567892", title="Astra 广告")]
+                   "title": "Astra tools", "source": "综合排行榜"}
+            data = [row, dict(row, id="BV1234567893", source="热门榜"),
+                    dict(row, id="BV1234567891", source="新投稿"), dict(row, id="BV1234567892", title="Astra 广告")]
             self.conn.execute("INSERT INTO bili_reference VALUES (?,?)", (t, json.dumps({"videos": data})))
         self.assertEqual(board_gaps(self.conn, self.topic, self.now, 10)["count"], 1)
         self.assertEqual(enroll_board_hits(self.db, self.conn, self.topic, self.now), 1)

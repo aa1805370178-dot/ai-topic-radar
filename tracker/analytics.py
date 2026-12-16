@@ -7,6 +7,7 @@ from itertools import chain, groupby
 from urllib.parse import quote
 
 from .board_stats import board_report, matches
+from .board_sources import eligible
 
 from . import METRICS, engagement
 from .creator_metrics import TopicDynamics, creator_metrics_line
@@ -160,11 +161,21 @@ def calculate_buckets(conn, topic, granularity, lower=0, upper=2**63-1, platform
             key = platform, bucket_at(work["added_at"], width)
             buckets.setdefault(key, empty_bucket(*key))["new_works"] += 1
 
+    add_board_signals(conn, topic, platforms, width, lower, observed_until, buckets)
+    for key, row in buckets.items():
+        counts = authors[key]
+        row["active_authors"] = len(counts)
+        row["top_author_share"] = max(counts.values()) / sum(counts.values()) if counts else 0
+        row["normalized_index"] = normalized_index(key[0], row, max(HOUR, width)) if measurable_index(row) else None
+    return sorted(buckets.values(), key=lambda row: (row["bucket_ts"], row["platform"]))
+
+
+def add_board_signals(conn, topic, platforms, width, lower, observed_until, buckets):
     for platform in platforms:
-        boards = conn.execute("""SELECT ts,title,rank,heat FROM board_snapshots WHERE platform=? AND ts>=? AND ts<?
+        boards = conn.execute("""SELECT ts,title,rank,heat,board FROM board_snapshots WHERE platform=? AND ts>=? AND ts<?
             ORDER BY ts""", (platform, lower, observed_until))
         for board in boards:
-            if matches(board["title"], topic):
+            if eligible(platform, board["board"]) and matches(board["title"], topic):
                 key = platform, bucket_at(board["ts"], width)
                 row = buckets.setdefault(key, empty_bucket(*key))
                 # Only one observed title at one timestamp can contribute the rank/heat bonus.
@@ -173,12 +184,30 @@ def calculate_buckets(conn, topic, granularity, lower=0, upper=2**63-1, platform
                 row["board_best_rank"] = min(row["board_best_rank"] or board["rank"], board["rank"])
                 if board["heat"] is not None:
                     row["board_max_heat"] = max(row["board_max_heat"] or 0, board["heat"])
-    for key, row in buckets.items():
-        counts = authors[key]
-        row["active_authors"] = len(counts)
-        row["top_author_share"] = max(counts.values()) / sum(counts.values()) if counts else 0
-        row["normalized_index"] = normalized_index(key[0], row, max(HOUR, width)) if measurable_index(row) else None
-    return sorted(buckets.values(), key=lambda row: (row["bucket_ts"], row["platform"]))
+
+
+def remove_legacy_positions(conn, topic):
+    """Refresh just the derived B站 rank fields in buckets containing old feed snapshots."""
+    required = any(c[1] == "normalized_index" and c[3] for c in conn.execute("PRAGMA table_info(topic_timeseries)"))
+    for granularity in ("hour", "day"):
+        width = WIDTHS[granularity]
+        rows = conn.execute("""SELECT * FROM topic_timeseries WHERE topic_id=? AND platform='B站'
+            AND granularity=? AND bucket_ts IN (SELECT ts / ? * ? FROM board_snapshots
+                WHERE platform='B站' AND board='热门榜')""", (topic["id"], granularity, width, width)).fetchall()
+        if not rows:
+            continue
+        buckets = {}
+        stamps = [row["bucket_ts"] for row in rows]
+        add_board_signals(conn, topic, ["B站"], width, min(stamps), max(stamps)+width, buckets)
+        for old in rows:
+            ts = old["bucket_ts"]
+            values = buckets.get(("B站", ts), {})
+            row = dict(old, board_best_rank=values.get("board_best_rank"), board_max_heat=values.get("board_max_heat"),
+                       board_signal=values.get("board_signal", 0))
+            score = normalized_index("B站", row, width) if measurable_index(row) else (0.0 if required else None)
+            conn.execute("""UPDATE topic_timeseries SET board_best_rank=?,board_max_heat=?,normalized_index=?
+                WHERE topic_id=? AND platform='B站' AND granularity=? AND bucket_ts=?""",
+                (row["board_best_rank"], row["board_max_heat"], score, topic["id"], granularity, ts))
 
 
 def measurable_index(row):
@@ -301,7 +330,10 @@ def curves(conn, topic, period, granularity, metric, platforms, now=None):
             name = board["platform"]
             points = [{"ts": p["ts"], "value": p["value"]} for p in board["points"] if p["value"] is not None]
             # Legacy clients only receive an unambiguous platform series.
-            if sum(b["platform"] == name and b["matched_count"] > 0 for b in report["boards"]) == 1 and points:
+            if not board["rank_eligible"]:
+                continue
+            if sum(b["platform"] == name and b["matched_count"] > 0 and b["rank_eligible"]
+                   for b in report["boards"]) == 1 and points:
                 series[name] = points
             for point in board["points"]:
                 if point["value"] is not None and point["value"] == board["best_rank"]:
@@ -432,7 +464,7 @@ def topic_summary(conn, topic, now, *, include_metrics=True):
     index = Counter()
     trend = Counter()
     report = board_report(conn, topic, max(0, now-DAY), now)
-    hits = [b for b in report["boards"] if b["matched_count"]]
+    hits = [b for b in report["boards"] if b["matched_count"] and b["rank_eligible"]]
     for row in series:
         trend[bucket_at(row["bucket_ts"], DAY)] += row["delta_engagement"]
         if row["bucket_ts"] >= lower:
@@ -591,7 +623,7 @@ def agent_topic_summary(conn, topic, period, limit, now, *, include_clusters=Tru
                 combined[ts] = max(combined.get(ts, 0), value)
         measured = [point["value"] for point in series[platform] if point["value"] is not None]
         index_sums[platform] = sum(measured)
-        hits = [b for b in report["boards"] if b["platform"] == platform and b["matched_count"]]
+        hits = [b for b in report["boards"] if b["platform"] == platform and b["matched_count"] and b["rank_eligible"]]
         comparison[platform] = {
             "observed_buckets": len(measured), "index_sum": round(index_sums[platform], 3),
             "matched_boards": len(hits), "first_place_count": sum(b["first_place_count"] for b in hits),
@@ -646,14 +678,14 @@ def agent_digest(period, topics, warnings):
                 def position(row):
                     def number(estimate):
                         return f"第 {estimate['rank']}/{estimate['candidate_count']}" if estimate["rank"] else "暂无估算"
-                    return (f"参照降权{number(row)}、话题折算{number(row['projection'])}"
+                    return (f"{number(row)}"
                             f"（命中 {row['matched_count']}/{row['sample_count']}）")
                 lines.append(f"- {current['platform']} · 话题样本估算 · 当前{position(current)} · 近24小时{position(day)}"
                              f"（纳入平台最少覆盖 {day['hours']} 小时）")
         for board in topic.get("board_report", {}).get("boards", []):
             if board["matched_count"]:
                 feed = board["position_kind"] == "list_position"
-                label = "综合热门" if feed else markdown_text(board["board"])
+                label = "综合热门·历史" if board["board"] == "热门榜" else markdown_text(board["board"])
                 position = f"列表最靠前第 {board['best_rank']} 条" if feed else f"最佳第 {board['best_rank']} 名"
                 lines.append(f"- {board['platform']} · {label} · 命中 {board['matched_count']} 条"
                              f" · {position}（{board['best_count']} 条达到）"

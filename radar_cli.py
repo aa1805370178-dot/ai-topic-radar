@@ -70,6 +70,8 @@ def main():
     from typing import get_args
     from tracker.platform_trends import TrendSort
     trends.add_argument("--topic-id", type=int)
+    trends.add_argument("--keyword", default="")
+    trends.add_argument("--facet", default="")
     trends.add_argument("--sort-by", choices=get_args(TrendSort), default="heat")
     trends.add_argument("--hours", type=int, choices=range(1, 13), default=3)
     trends.add_argument("--limit", type=int, choices=range(1, 11), default=5)
@@ -156,6 +158,10 @@ def main():
         from tracker.analyzer import vault_redactor
         from tracker.db import now_ts
         from tracker.platform_trends import platform_trends
+        if args.topic_id is None and args.sort_by != "heat":
+            parser.error("--sort-by 需要指定 --topic-id")
+        if args.topic_id is not None and (args.keyword or args.facet):
+            parser.error("关键词和标签筛选仅用于公开榜")
 
         if not db.path.is_file():
             parser.error("SQLite 数据库不存在")
@@ -165,7 +171,7 @@ def main():
             if not topic or args.platform not in topic["platforms"]:
                 parser.error("话题不存在或未追踪该平台")
         with db.connect() as conn:
-            result = platform_trends(conn, args.platform, args.topic_id, now_ts(), args.hours, args.limit, args.sort_by)
+            result = platform_trends(conn, args.platform, args.topic_id, now_ts(), args.hours, args.limit, args.sort_by, args.keyword, args.facet)
         output(redact_agent_fields(result, vault_redactor(vault)))
         return 0
     if args.command == "auth-status":

@@ -11,7 +11,8 @@ MCP_CONFIGS = {".mcp.json", "mcp_config.json"}
 FILES = (".mcp.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
          "plugin.json", "mcp_config.json", "skills/ai-topic-radar/SKILL.md",
          "plugins/dsh-ai-topic-radar/icon.svg", "plugins/dsh-ai-topic-radar/README.md",
-         "docs/AGENT_SETUP.md", "docs/CREDENTIALS.md", "docs/MODELS.md", "docs/SAMPLING.md", "docs/RANKING.md", "README.md", "LICENSE", "DISCLAIMER.md",
+         "docs/AGENT_SETUP.md", "docs/CREDENTIALS.md", "docs/MODELS.md", "docs/SAMPLING.md", "docs/RANKING.md",
+         "docs/BOARD_INDEX.md", "README.md", "DESIGN.md", "AGENTS.md", "LICENSE", "DISCLAIMER.md",
          "plugins/dsh-ai-topic-radar/lib/index.js", "plugins/dsh-ai-topic-radar/package.json",
          "plugins/dsh-ai-topic-radar/locale/en.json", "plugins/dsh-ai-topic-radar/locale/zh.json",
          "plugins/dsh-ai-topic-radar/cordis.patch.yml", "plugins/dsh-ai-topic-radar/LICENSE")

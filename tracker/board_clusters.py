@@ -5,6 +5,7 @@ from collections import defaultdict
 
 from .clustering import CPU_MODEL, GPU_MODEL, ClusteringUnavailable, ZeroCostTopicEngine, prefer_qwen, unit_vectors
 from .db import now_ts
+from .board_sources import ranked_video
 from .sections import MAX_AGE, snapshot_data
 
 MIN_SIMILARITY = .80
@@ -82,7 +83,7 @@ def compute(db):
         batch = json.loads(latest["items"]) if latest and 0 <= now_ts() - latest["ts"] <= MAX_AGE else {}
         videos = batch if isinstance(batch, list) else batch.get("videos", [])
         uploads = list(dict.fromkeys(v["title"] for v in videos if "新投稿" in v.get("sources", [v["source"]])))
-        reference = list(dict.fromkeys(v["title"] for v in videos if v["source"] != "新投稿"))
+        reference = list(dict.fromkeys(v["title"] for v in videos if ranked_video(v)))
         texts = list(dict.fromkeys(charts + uploads + reference))
         for model in ([GPU_MODEL, CPU_MODEL] if prefer_qwen() else [CPU_MODEL]):
             try:
@@ -98,12 +99,17 @@ def compute(db):
                   "links": similarity_links([digest(t) for t in texts], vectors)}
         freeze = videos and isinstance(batch, dict) and "semantic" not in batch
         if freeze:
+            from .board_identity import group_snapshot, previous_groups
             # Cluster the exact hourly comparison population, independent of other chart refreshes.
             frozen = cluster_titles(reference, vectors[[index[t] for t in reference]]) if reference else {}
             keys = frozen.keys() | upload_map.keys()
             edges = {key: {k: v for k, v in links.items() if k in keys}
                      for key, links in result["links"].items() if key in keys}
             batch["semantic"] = result | {"ts": now_ts(), "mapping": frozen, "links": edges}
+            if reference:
+                with db.connect() as conn:
+                    prior = previous_groups(conn, latest["ts"])
+                batch["semantic"]["groups"] = group_snapshot(latest["ts"], batch, prior)
         with db.connect(write=True) as conn:
             engine._renew(conn, token)
             if freeze:

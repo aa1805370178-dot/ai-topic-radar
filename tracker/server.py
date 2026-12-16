@@ -627,17 +627,40 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         with db.connect() as conn:
             return agent_output(history(conn, topic_id, event_id, limit, at, member_limit, offset))
 
+    @app.get("/api/agent/bili-terms")
+    def bili_terms(keyword: Annotated[str, Query(max_length=100)] = "",
+                   term: Annotated[str, Query(max_length=100)] = "",
+                   limit: Annotated[int, Query(ge=1, le=100)] = 20,
+                   offset: Annotated[int, Query(ge=0, le=2147483647)] = 0):
+        from .board_terms import read
+        with db.connect() as conn:
+            return agent_output(read(conn, keyword, term, limit, offset))
+
+    @app.get("/api/agent/bili-topics")
+    def bili_topics(bv: Annotated[str, Query(pattern=r"^BV[A-Za-z0-9]{10}$")] | None = None,
+                    platform_topic_id: Annotated[int, Query(ge=1, lt=2**53)] | None = None,
+                    limit: Annotated[int, Query(ge=1, le=168)] = 24):
+        from .board_topics import read_cache
+        if (bv is None) == (platform_topic_id is None):
+            raise HTTPException(422, "请传一个 BV 或 B站平台话题编号")
+        with db.connect() as conn:
+            return agent_output(read_cache(conn, now_ts(), bv, platform_topic_id, limit))
+
     @app.get("/api/agent/platform-trends")
     def platform_trends(platform: Platform, topic_id: Annotated[int, Query(ge=1, lt=2**63)] | None = None,
                         hours: Annotated[int, Query(ge=1, le=12)] = 3,
-                        limit: Annotated[int, Query(ge=1, le=10)] = 5, sort_by: TrendSort = "heat"):
+                        limit: Annotated[int, Query(ge=1, le=10)] = 5, sort_by: TrendSort = "heat",
+                        keyword: Annotated[str, Query(max_length=100)] = "",
+                        facet: Annotated[str, Query(max_length=60)] = ""):
         from .platform_trends import platform_trends as analyze
-        if topic_id is None and sort_by in ("accelerating_authors", "rate_gain", "revisit_rate"):
+        if topic_id is not None and (keyword or facet):
+            raise HTTPException(422, "关键词和标签筛选用于公开榜，请省略 topic_id")
+        if topic_id is None and sort_by != "heat":
             raise HTTPException(422, "按同批回访排序需要传入 topic_id")
         if topic_id is not None and platform not in get_topic(topic_id)["platforms"]:
             raise HTTPException(422, "未追踪该平台")
         with db.connect() as conn:
-            result = analyze(conn, platform, topic_id, now_ts(), hours, limit, sort_by)
+            result = analyze(conn, platform, topic_id, now_ts(), hours, limit, sort_by, keyword, facet)
         return agent_output(result)
 
     @app.get("/api/topics/{topic_id}/site-ranks")
@@ -649,7 +672,15 @@ def create_app(db_path=DEFAULT_DB, *, vault_path=None, autostart=True, adapter_f
         if refresh:
             scheduler.refresh_sections()
         with db.connect() as conn:
-            result = site_ranks(conn, topic, now_ts())
+            from .board_flow import board_flow
+            now = now_ts()
+            result = site_ranks(conn, topic, now)
+            result["flow"] = [board_flow(conn, platform, now, topic=topic) for platform in topic["platforms"]]
+            if "B站" in topic["platforms"]:
+                latest = conn.execute("""SELECT started_at,finished_at,items_sampled FROM collector_runs
+                    WHERE topic_id=? AND platform='B站' AND stage='resample' AND ok=1 AND items_sampled>0
+                    AND finished_at<=? ORDER BY finished_at DESC,id DESC LIMIT 1""", (topic_id, now)).fetchone()
+                result["bili_resample"] = dict(latest) if latest else None
         return agent_output(result | {"refresh_policy": sections.refresh_policy(scheduler)})
 
     @app.get("/api/topics/{topic_id}/boards")

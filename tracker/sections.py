@@ -1,26 +1,36 @@
 """Current whole-platform boards, independent of topic membership and historical metrics."""
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from math import log2
+from time import monotonic
 from .board_stats import link, position_kind, snapshot_interval
+from .board_tags import cached_tags
+from .board_sources import ACCOUNT, GUEST, NATIONAL, eligible, policy
+from .adapters.base import BoardEntry, Collection
 from .adapters.bilibili import Bilibili, PARTITIONS
 
 from . import PLATFORMS
 from .db import DAY, HOUR, safe_url
 
 CHECK_INTERVAL = 5 * 60
+BILI_INTERVAL = 15 * 60
 BACKGROUND_INTERVAL = HOUR
 PARTITION_INTERVAL = HOUR
 MAX_AGE = 3 * HOUR
 
 
 def refresh_policy(scheduler):
+    with scheduler.db.connect() as conn:
+        last, hourly = bili_attempts(conn)
     return {"foreground_seconds": CHECK_INTERVAL, "background_seconds": BACKGROUND_INTERVAL,
+            "bili_seconds": BILI_INTERVAL, "bili_attempt": last,
             "background_enabled": scheduler.status()["running"], "partition_seconds": PARTITION_INTERVAL,
             "checked_at": scheduler.sections_checked or None,
+            "partition_attempt": hourly,
             "method": "雷达检查周期。上游更新时间可能不同，备用榜仅在主来源不可用时尝试。"}
 
 
@@ -79,13 +89,16 @@ def cache_boards(conn, entries):
         if row.title and row.rank > 0:
             groups[row.platform, row.ts].append({
                 "title": row.title, "rank": row.rank, "url": safe_url(row.url),
+                **({"views": row.metrics.views} if row.metrics and row.metrics.views is not None else {}),
+                **({"tags": row.tags, "tags_at": row.tags_at or row.ts} if getattr(row, "tags", ()) else {}),
                 "heat": row.heat, "category": row.category, "board": row.board})
     by_board = defaultdict(list)
     for (platform, ts), group in groups.items():
         for item in group:
             by_board[platform, item["board"], ts].append(item)
         # Category charts have fixed quotas. Keep them out of the broad chart's denominator.
-        items = merge_boards(platform, [item for item in group if not item["board"].startswith("分区榜·")])
+        items = merge_boards(platform, [item for item in group if not item["board"].startswith("分区榜·")
+                                        and eligible(platform, item["board"])])
         if not items:
             continue
         store_history(conn, platform, ts, items)
@@ -99,26 +112,181 @@ def cache_boards(conn, entries):
         conn.execute("DELETE FROM section_samples WHERE ts < ?", (max(ts for _, _, ts in by_board) - DAY,))
 
 
+def with_cached_tags(row, cache):
+    if row.tags or not (row.board == NATIONAL or row.board.startswith("分区榜·")):
+        return row
+    key = row.url.partition("/video/")[2].split("?")[0].strip("/")
+    if key in cache:
+        stamp, tags = cache[key]
+        if stamp <= row.ts:
+            return replace(row, tags=tags, tags_at=stamp)
+    return row
+
+
+def _latest_primary(conn, now):
+    return conn.execute("""SELECT MAX(ts) FROM section_samples
+        WHERE platform='B站' AND board=? AND ts>? AND ts<=?""", (NATIONAL, now-HOUR, now)).fetchone()[0]
+
+
+def _recent_primary(conn, stamp):
+    # Rehydrate only the fields used for subscription matching. Never replay metrics.
+    return [BoardEntry("B站", stamp, row["title"], row["rank"], heat=row.get("heat"),
+                       url=row["url"], board=board, category=row.get("category", ""))
+            for board, raw in conn.execute("""SELECT board,items FROM section_samples
+                WHERE platform='B站' AND ts=? AND board IN (?,?,?)""", (stamp, NATIONAL, GUEST, ACCOUNT))
+            for row in json.loads(raw)]
+
+
+def bili_attempts(conn):
+    """Dashboard and CLI share the published attempts, including partial results."""
+    latest = conn.execute("SELECT result FROM bili_chart_attempts ORDER BY ts DESC LIMIT 1").fetchone()
+    hourly = conn.execute("""SELECT result FROM bili_chart_attempts
+        WHERE COALESCE(json_extract(result,'$.scope'),'hourly')='hourly'
+        AND json_extract(result,'$.status')!='running' ORDER BY ts DESC LIMIT 1""").fetchone()
+    return json.loads(latest[0]) if latest else {}, json.loads(hourly[0]) if hourly else {}
+
+
+def _claim_bili(scheduler, now, subscription, retry_of=None):
+    """Serialize the decision across dashboard, worker threads and one-shot CLI processes."""
+    with scheduler.db.connect(write=True) as conn:
+        last, previous = bili_attempts(conn)
+        ref = conn.execute("SELECT MAX(ts) FROM bili_reference WHERE ts<=?", (now,)).fetchone()[0]
+        stamp = max(previous.get("ts", 0), ref or 0)
+        due_at = stamp + PARTITION_INTERVAL if stamp else now
+        scheduler.partition_attempt = previous
+        scheduler.bili_attempt = last
+        last_ts = last.get("ts", 0)
+        if not last:
+            # Older databases may have samples but no attempt journal yet.
+            last_ts = _latest_primary(conn, now) or 0
+        # A crashed worker releases its claim after one foreground interval.
+        blocked = last.get("status") == "blocked" or last.get("uploads_blocked")
+        retry = last_ts + (HOUR if blocked else BILI_INTERVAL) if last_ts else 0
+        # An operator can move one failed hourly round forward. Compare the original
+        # attempt inside the claim transaction so a second process cannot replay it.
+        if retry_of is not None:
+            if (subscription or last_ts != retry_of or last.get("status") != "blocked"
+                    or last.get("scope") != "hourly" or (ref is not None and ref >= last_ts)
+                    or now < last_ts + BILI_INTERVAL):
+                raise ValueError("该轮次已变化、已有参照或尚未到最短采集间隔")
+            due_at = retry = now
+        scheduler.next_partition_at = max(due_at, retry)
+        # Reserve the final interval for the synchronized hourly observation.
+        if now < retry or (now < due_at and (subscription or due_at-now < BILI_INTERVAL)):
+            observed = _latest_primary(conn, now)
+            rows = _recent_primary(conn, observed) if observed else []
+            note = "采集冷却中" if blocked else "榜单采集中" if last.get("status") == "running" else "复用榜单"
+            note += f"，原始观测 {observed}" if rows else "，暂无本轮可用快照"
+            return None, Collection(rows, "cache", (note,), bool(rows))
+        attempt = {"ts": now, "scope": "hourly" if now >= due_at else "primary",
+                   "status": "running", "boards": {}}
+        if retry_of is not None:
+            attempt["retry_of"] = retry_of
+        conn.execute("INSERT INTO bili_chart_attempts VALUES(?,?)", (now, json.dumps(attempt)))
+        scheduler.bili_attempt = attempt.copy()
+        return attempt, None
+
+
+def _hourly_inputs(db, now):
+    with db.connect() as conn:
+        last_seen = dict(conn.execute("""SELECT board,MAX(ts) FROM section_samples
+            WHERE platform='B站' AND board LIKE '分区榜·%' AND ts<=? GROUP BY board""", (now,)))
+        cache = cached_tags(conn, now)
+        for ts, raw in conn.execute("SELECT ts,items FROM bili_reference WHERE ts BETWEEN ? AND ? ORDER BY ts",
+                                    (now - DAY, now)):
+            data = json.loads(raw)
+            for v in data if isinstance(data, list) else data["videos"]:
+                tag_ts = v.get("tags_at", ts)
+                if v.get("tags") and cache.get(v["id"], (0,))[0] < tag_ts <= now:
+                    cache[v["id"]] = (tag_ts, tuple(v["tags"]))
+    return last_seen, cache
+
+
+def _clean_boards(rows, redact, now):
+    return [replace(row, title=redact(row.title), category=redact(row.category),
+                    tags=tuple(redact(t) for t in row.tags))
+            for row in rows if -300 <= now - row.ts <= MAX_AGE]
+
+
+def bili_boards(scheduler, adapter, now, redact, *, subscription=False, retry_of=None):
+    """Single owner of Bilibili live board acquisition and snapshot publication."""
+    with getattr(scheduler, "bili_lock", nullcontext()):
+        attempt, cached = _claim_bili(scheduler, now, subscription, retry_of)
+        if cached is not None:
+            return cached
+        hourly = attempt["scope"] == "hourly"
+        uploads, draws, rows = [], [], []
+        response = Collection([], "unavailable", (), False)
+        attempt["status"] = "unavailable"
+        started = monotonic()
+        adapter.chart_errors = []
+        try:
+            attempt["rank_transport"] = adapter.open_rank_page()
+            response = adapter.collect("board", now)
+            rows = list(response.items)
+            attempt["primary"] = dict(Counter(row.board for row in rows))
+            attempt["status"] = "ok" if any(r.board == NATIONAL for r in rows) else "unavailable"
+            if adapter.blocked or getattr(adapter, "board_limited", False):
+                attempt["status"] = "blocked"
+            elif hourly:
+                last_seen, cache = _hourly_inputs(scheduler.db, now)
+                try:
+                    rows.extend(adapter.partition_boards(now, last_seen))
+                except Exception as exc:
+                    attempt["error"] = type(exc).__name__
+                log = getattr(adapter, "partition_log", {})
+                states = {v["status"] for v in log.values()}
+                attempt.update(boards=log, status="blocked" if "blocked" in states else
+                               "complete" if states == {"ok"} and len(log) == len(PARTITIONS)
+                               else "partial" if any(v["count"] for v in log.values()) else "unavailable")
+                if attempt["status"] != "blocked":
+                    try:
+                        uploads.extend(adapter.recent_uploads(now, draws))
+                        if getattr(adapter, "board_limited", False):
+                            attempt["uploads_blocked"] = True
+                    except Exception as exc:
+                        attempt["uploads_error"] = type(exc).__name__
+                rows = [with_cached_tags(row, cache) for row in rows]
+        except Exception as exc:
+            attempt.update(error=type(exc).__name__, status="unavailable")
+        finally:
+            adapter.close_rank_page()
+        attempt["errors"] = adapter.chart_errors
+        attempt["elapsed"] = round(monotonic()-started, 3)
+        items = _clean_boards(rows, redact, now)
+        with scheduler.db.connect(write=True) as conn:
+            cache_boards(conn, items)
+            conn.execute("UPDATE bili_chart_attempts SET result=? WHERE ts=?", (json.dumps(attempt), now))
+            conn.execute("DELETE FROM bili_chart_attempts WHERE ts<?", (now-7*DAY,))
+            if hourly and (draws or uploads or any(eligible("B站", r.board) for r in items)):
+                from .site_ranks import save_reference
+                save_reference(conn, now, items, uploads, redact, draws, partition_attempt=attempt)
+        if hourly and hasattr(scheduler, "queue_board_terms"):
+            scheduler.queue_board_terms(now)
+        scheduler.bili_attempt = attempt
+        if hourly:
+            scheduler.partition_attempt = attempt
+        if hourly or attempt["status"] == "blocked":
+            scheduler.next_partition_at = now + PARTITION_INTERVAL
+        primary = [r for r in items if not r.board.startswith("分区榜·")]
+        return replace(response, items=primary)
+
+
 def refresh(scheduler, now):
-    """Reuse the existing adapter credentials and the public fallback. Isolate source failures."""
-    with scheduler.db.connect() as conn:
-        stamp = conn.execute("SELECT MAX(ts) FROM bili_reference").fetchone()[0]
-    uploads, draws = [], []
+    """Other platforms retain their own cadence and public fallback."""
+    redact = scheduler.vault.redactor()
+    # Do not continuously resubmit all platforms if the Bili adapter cannot start.
+    if getattr(scheduler, "next_partition_at", 0) <= now:
+        scheduler.next_partition_at = now + PARTITION_INTERVAL
 
     def platform_board(platform):
         try:
             with scheduler.adapter_factory(platform, scheduler.vault, scheduler.browser) as adapter:
-                rows = adapter.collect("board", now).items
-                if isinstance(adapter, Bilibili) and (not stamp or now - stamp >= PARTITION_INTERVAL):
-                    try:
-                        uploads.extend(adapter.recent_uploads(now, draws))
-                    except Exception:
-                        pass  # Independent of chart availability.
-                    try:
-                        rows = rows + adapter.partition_boards(now)
-                    except Exception:
-                        pass  # Keep broad charts if the optional partition request failed.
-                return rows
+                if platform == "B站" and isinstance(adapter, Bilibili):
+                    result = bili_boards(scheduler, adapter, now, redact)
+                    # Bili snapshots are already committed. Never cache them again with a new timestamp.
+                    return None if result.items else []
+                return adapter.collect("board", now).items
         except Exception:
             return []
 
@@ -133,18 +301,15 @@ def refresh(scheduler, now):
         direct = {name: pool.submit(platform_board, name) for name in ("B站", "微博", "抖音")}
         boards = public.result()
         items = []
-        redact = scheduler.vault.redactor()
         for name in PLATFORMS:
             rows = direct[name].result() if name in direct else []
+            if rows is None:
+                continue
             if not rows:
                 rows = boards.get(name, ([], ""))[0]
-            items.extend(replace(row, title=redact(row.title), category=redact(row.category))
-                         for row in rows if -300 <= now - row.ts <= MAX_AGE)
+            items.extend(_clean_boards(rows, redact, now))
     with scheduler.db.connect(write=True) as conn:
         cache_boards(conn, items)
-        if draws or uploads or any(row.board.startswith("分区榜·") for row in items):
-            from .site_ranks import save_reference
-            save_reference(conn, now, items, uploads, redact, draws)
 
 
 def legacy_samples(conn, now, platform=""):
@@ -195,7 +360,7 @@ def sample_history(db, now, platform="", board="", limit=20, offset=0):
             if previous is not None and positions != previous:
                 last_change = ts
             previous = positions
-        choices.append({"platform": name, "board": label, "latest_ts": latest, "stale": now - latest > MAX_AGE,
+        choices.append({**policy(name, label), "platform": name, "board": label, "latest_ts": latest, "stale": now - latest > MAX_AGE,
                         "position_kind": position_kind(name, label),
                         "median_snapshot_seconds": snapshot_interval(history), "last_position_change_at": last_change,
                         "snapshot_count": len(history), "distinct_count": len(seen), "latest_count": len(history[latest])})
@@ -223,6 +388,11 @@ def snapshot_data(db, now, *, expanded=False):
         stamp = snapshot["ts"] if snapshot else None
         fresh = stamp is not None and -300 <= now - stamp <= MAX_AGE
         items = json.loads(snapshot["items"]) if fresh else []
+        # Old snapshots merged popular positions into chart ranks. Expand the
+        # stored provenance before selecting the best eligible position again.
+        items = merge_boards(name, [dict(item, board=board, rank=rank) for item in items
+                            for board, rank in item.get("ranks", {item["board"]: item["rank"]}).items()
+                            if eligible(name, board)])
         coverage = {}
         if name == "B站":
             extras = [item | {"sample_ts": row["ts"]} for row in supplements for item in json.loads(row["items"])]
@@ -288,7 +458,7 @@ def weighted(items):
         yield item, weight / total
 
 
-def store_history(conn, platform, ts, items):
+def history_scores(items):
     native, normalized = defaultdict(float), defaultdict(float)
     inferred = False
     for item, weight in weighted(items):
@@ -296,8 +466,12 @@ def store_history(conn, platform, ts, items):
         inferred |= method != "平台分区"
         native[section] += weight * 100
         normalized[classify(item, True)[0]] += weight * 100
-    scores = {"native": native, "combined": normalized, "inferred": inferred,
+    return {"policy": "ranked-v3", "native": native, "combined": normalized, "inferred": inferred,
               "has_labels": any(item["category"] for item in items)}
+
+
+def store_history(conn, platform, ts, items):
+    scores = history_scores(items)
     conn.execute("""INSERT INTO section_history VALUES (?,?,?,?) ON CONFLICT(platform,hour)
         DO UPDATE SET ts=excluded.ts,scores=excluded.scores WHERE excluded.ts>=section_history.ts""",
                  (platform, ts // HOUR * HOUR, ts, json.dumps(scores, ensure_ascii=False)))
@@ -316,11 +490,30 @@ def backfill(db, now):
                 AND h.hour=b.ts/3600*3600) ORDER BY b.ts,b.rank""", (now - 30 * DAY, now)).fetchall()
     groups = defaultdict(list)
     for row in rows:
-        groups[row["platform"], row["ts"]].append(dict(row) | {"category": "", "url": row["url"] or ""})
+        if eligible(row["platform"], row["board"]):
+            groups[row["platform"], row["ts"]].append(dict(row) | {"category": "", "url": row["url"] or ""})
     if groups:
         with db.connect(write=True) as conn:
             for (platform, ts), items in groups.items():
                 store_history(conn, platform, ts, merge_boards(platform, items))
+
+
+def historical_national(conn, since, end):
+    """Rebuild v2 hours from the latest intact chart, without rewriting stored history."""
+    latest = {}
+    for ts, raw in conn.execute("""SELECT ts,items FROM section_samples WHERE platform='B站'
+            AND board='综合排行榜' AND ts BETWEEN ? AND ? ORDER BY ts""", (since, end)):
+        latest[ts // HOUR * HOUR] = ts, json.loads(raw)
+    charts = defaultdict(list)
+    for ts, title, rank in conn.execute("""SELECT ts,title,rank FROM board_snapshots
+            WHERE platform='B站' AND board='综合排行榜' AND ts BETWEEN ? AND ? ORDER BY ts,rank""", (since, end)):
+        charts[ts].append({"title": title, "rank": rank, "category": ""})
+    for ts, items in charts.items():
+        hour = ts // HOUR * HOUR
+        if ts > latest.get(hour, (0,))[0] and len(items) >= 10 and all(
+                r["rank"] == n for n, r in enumerate(items, 1)):
+            latest[hour] = ts, items
+    return {hour: history_scores(items) for hour, (_, items) in latest.items()}
 
 
 def curves(db, now, section, platform, period):
@@ -329,10 +522,17 @@ def curves(db, now, section, platform, period):
     with db.connect() as conn:
         rows = conn.execute("""SELECT * FROM section_history WHERE hour BETWEEN ? AND ? ORDER BY hour""",
                             (now - duration, now)).fetchall()
+        legacy = [r["hour"] for r in rows if "B站" in series and r["platform"] == "B站"
+                  and json.loads(r["scores"]).get("policy") != "ranked-v3"]
+        rebuilt = historical_national(conn, min(legacy), min(now, max(legacy)+HOUR-1)) if legacy else {}
     for row in rows:
         if row["platform"] not in series:
             continue
         data = json.loads(row["scores"])
+        if row["platform"] == "B站" and data.get("policy") != "ranked-v3":
+            data = rebuilt.get(row["hour"])
+            if not data:
+                continue  # A legacy mixed percentage cannot be decomposed on its own.
         values = data["native" if platform else "combined"]
         value = round(values.get(section, 0), 2)
         if platform and not data["has_labels"] and section not in RULES and section != "未分类":

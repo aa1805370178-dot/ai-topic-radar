@@ -29,7 +29,7 @@ function json(response, data, status = 200) {
   response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data))
 }
 
-const ping = { ok: true, service: 'ai-topic-radar', version: '2.0.0' }
+const ping = { ok: true, service: 'ai-topic-radar', version: '3.0.0' }
 
 test('registers Cordis tools with raw schemas and calls the expected HTTP routes', async t => {
   const seen = []

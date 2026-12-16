@@ -9,6 +9,7 @@ from math import fsum
 from . import METRICS, engagement
 from .adapters.base import NormalizedWork, valid_id, work_url
 from .board_stats import matches
+from .board_sources import ranked_video
 from .db import DAY, HOUR
 from .sections import MAX_AGE
 
@@ -134,8 +135,8 @@ def missing_chart_items(conn, topic, now):
                                         (topic["id"],))}
     for ts, rows in chart_rows(conn, now-MAX_AGE, now):
         if rows:
-            return ts, [r for r in rows if r["id"] not in tracked and valid_id("B站", r["id"])
-                        and matches(r["title"], topic)]
+            return ts, [v for r in rows if (v := ranked_video(r)) and r["id"] not in tracked
+                        and valid_id("B站", r["id"]) and matches(r["title"], topic)]
     return None, []
 
 

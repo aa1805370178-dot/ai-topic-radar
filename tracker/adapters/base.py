@@ -71,6 +71,8 @@ class BoardEntry:
     metrics: MetricPoint | None = None
     published: int = 0
     author_id: str = ""
+    tags: tuple[str, ...] = ()
+    tags_at: int = 0
 
 
 @dataclass(frozen=True)
@@ -251,10 +253,18 @@ class PlatformAdapter:
             self.release_browser()
             raise Unavailable("用户正在登录，已暂停后台浏览器采集", blocked=True)
 
-    def http(self, url, *, params=None, credential=None, body=None, raw=False):
-        headers = {"Referer": self.home} if self.home else {}
+    def http(self, url, *, params=None, credential=None, body=None, raw=False, referer=None):
+        origin_page = self.home if referer is None else referer
+        headers = {"Referer": origin_page} if origin_page else {}
         if credential == "cookie" and self.cookie:
-            headers["Cookie"] = self.cookie
+            scoped = self.credentials.get("cookie_by_host")
+            if scoped is not None:
+                host = urlsplit(url).hostname
+                if host not in scoped:
+                    raise Unavailable("当前站点未同步登录")
+                headers["Cookie"] = scoped[host]
+            else:
+                headers["Cookie"] = self.cookie
         elif credential == "tikhub":
             headers["Authorization"] = f"Bearer {self.token}"
         self.session.cookies.clear()
@@ -270,6 +280,9 @@ class PlatformAdapter:
                     raise Unavailable("响应超过读取上限")
         if raw:
             return data.decode("utf-8", "replace")
+        return self._response_json(data, response.headers)
+
+    def _response_json(self, data, headers):
         return json.loads(data)
 
     def tik(self, path, *, params=None, body=None):

@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from tracker.db import HOUR, Database
 from tracker.platform_trends import decide, panel_rate
 from tracker.server import create_app
-from tracker.site_ranks import multi_attachment
+from tracker.site_ranks import paired_support
 from tracker.topic_methods import cluster_keywords, diverse_examples
 
 
@@ -57,15 +57,11 @@ class ProductTests(unittest.TestCase):
                      (2*HOUR, {"likes": 100030}, "other"), (3*HOUR, {"likes": 100030}, "api")]:
             self.assertIsNone(rate(points[:2] + [last]))
 
-    def test_multicluster_support_never_double_counts(self):
+    def test_each_overlap_is_charged_once(self):
         hits = {"a", "b"}
-        groups = [{"a", "c"}, {"b", "d"}]
-        coefficient, n, matched = multi_attachment(hits, groups, {"d": [(.95, "a")]})
-        self.assertAlmostEqual(coefficient, .5 ** .5)
-        self.assertEqual((n, matched), (2, 2))
-        self.assertEqual(multi_attachment(hits, [{"a"}, {"b"}], {}), (1, 2, 2))
-        self.assertEqual(multi_attachment({"a"}, [{"b"}, {"c"}], {"c": [(.85,"a")], "b": [(.9,"a")]}),
-                         (.5, 1, 1))
+        result = paired_support(hits, {"a", "c", "d"}, {"c": [(.95, "a"), (.85, "b")], "d": [(.9, "b")]})
+        self.assertEqual(set(result), {"a", "d"})
+        self.assertAlmostEqual(sum(result.values()), 1.5)
 
     def test_keywords_and_non_repetitive_examples(self):
         titles = {1: "topic alpha", 2: "topic alpha", 3: "design beta", 4: "design gamma"}

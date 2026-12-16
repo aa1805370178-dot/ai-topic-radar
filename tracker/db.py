@@ -18,6 +18,8 @@ TIER_INTERVALS = {"warm": 5 * HOUR, "cold": DAY}
 TIER_BUDGETS = {"warm": 24, "cold": 12}
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS tracker_migrations (name TEXT PRIMARY KEY);
+
 CREATE TABLE IF NOT EXISTS topics (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT UNIQUE NOT NULL,
@@ -114,6 +116,41 @@ SCHEMA += """
 CREATE TABLE IF NOT EXISTS bili_reference (
     ts INTEGER PRIMARY KEY, items TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bili_board_tags (
+    bv TEXT NOT NULL, ts INTEGER NOT NULL, tags TEXT NOT NULL, PRIMARY KEY (bv, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bili_board_tags_ts ON bili_board_tags(ts);
+CREATE TABLE IF NOT EXISTS bili_board_descriptions (
+    bv TEXT NOT NULL, ts INTEGER NOT NULL, description TEXT NOT NULL, PRIMARY KEY (bv, ts)
+);
+CREATE TABLE IF NOT EXISTS bili_chart_attempts (
+    ts INTEGER PRIMARY KEY, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bili_term_works (
+    bv TEXT PRIMARY KEY, creator TEXT NOT NULL, title TEXT NOT NULL, first_ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bili_term_first ON bili_term_works(first_ts);
+CREATE TABLE IF NOT EXISTS bili_term_candidates (
+    keyword TEXT NOT NULL, term TEXT NOT NULL, first_ts INTEGER NOT NULL, evidence TEXT NOT NULL,
+    PRIMARY KEY (keyword,term)
+);
+CREATE TABLE IF NOT EXISTS bili_term_verified (
+    keyword TEXT NOT NULL, term TEXT NOT NULL, first_ts INTEGER NOT NULL, evidence TEXT NOT NULL,
+    verified_ts INTEGER NOT NULL, PRIMARY KEY (keyword,term)
+);
+CREATE TABLE IF NOT EXISTS bili_term_state (
+    id INTEGER PRIMARY KEY CHECK(id=1), ts INTEGER NOT NULL, stats TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bili_tag_evidence (
+    bv TEXT NOT NULL, ts INTEGER NOT NULL, topics TEXT NOT NULL, ordinary TEXT NOT NULL, mission_id INTEGER,
+    PRIMARY KEY (bv, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bili_evidence_ts ON bili_tag_evidence(ts);
+CREATE TABLE IF NOT EXISTS bili_topic_snapshots (
+    topic_id INTEGER NOT NULL, ts INTEGER NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY (topic_id, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_bili_topic_ts ON bili_topic_snapshots(ts);
 CREATE TABLE IF NOT EXISTS section_vectors (
     model TEXT NOT NULL, digest TEXT NOT NULL, vector BLOB NOT NULL,
     PRIMARY KEY (model, digest)
@@ -527,7 +564,9 @@ class Database:
         from .analytics import bucket_deltas, bucket_at
 
         now = now_ts() if now is None else now
-        with self.connect(write=True) as conn:
+        # SQLite allows only one writer. Load a consistent snapshot, release
+        # it, and calculate the queue without blocking other platforms.
+        with self.connect() as conn:
             topic = conn.execute("SELECT interval_minutes FROM topics WHERE id=?", (topic_id,)).fetchone()
             queues = {name: [] for name in ("pinned", "hot", "warm", "cold")}
             if topic is None:
@@ -543,43 +582,45 @@ class Database:
                 LEFT JOIN tracker_attempts a USING(topic_id,platform,work_id)
                 WHERE tw.topic_id=? AND tw.platform=? ORDER BY last_attempt,tw.added_at,tw.work_id""",
                 (topic_id, platform)).fetchall()
-            population = dict.fromkeys(TIER_BUDGETS, 0)
-            changed = []
-            lower = bucket_at(now-DAY, HOUR)
-            for record in rows:
-                row = dict(record)
-                tier = row["tracking_tier"]
-                if row["pinned"]:
-                    queues["pinned"].append(row)
-                    continue
-                age = now - (row["published"] or row["first_seen"])
-                recent = bucket_deltas(history.get(row["work_id"], []), HOUR, lower)
-                fast = sum(point.get("engagement", 0) for ts, point in recent.items()
-                           if ts >= bucket_at(now-6*HOUR, HOUR))
-                residual = sum(point.get("engagement", 0) for point in recent.values())
-                if age <= 3*DAY or fast >= 10:
-                    current = "hot"
-                elif age <= 14*DAY or residual > 0:
-                    current = "warm"
-                elif age <= 30*DAY or now-row["added_at"] <= 30*DAY:
-                    current = "cold"
-                else:
-                    current = "stopped"
-                if current != tier:
-                    changed.append((current, topic_id, platform, row["work_id"]))
-                row["tracking_tier"] = current
-                if current in population:
-                    population[current] += 1
-                if current in queues and (not row["last_attempt"] or
-                                         now-row["last_attempt"] >= TIER_INTERVALS.get(current, 0)):
-                    queues[current].append(row)
-            conn.executemany("UPDATE topic_works SET tracking_tier=? WHERE topic_id=? AND platform=? AND work_id=?",
-                             changed)
-            for tier, base in TIER_BUDGETS.items():
-                windows = max(1, TIER_INTERVALS[tier] // (topic["interval_minutes"]*60))
-                budget = max(base, math.ceil(population[tier] / windows))
-                queues[tier] = queues[tier][:budget]
-            return queues
+        population = dict.fromkeys(TIER_BUDGETS, 0)
+        changed = []
+        lower = bucket_at(now-DAY, HOUR)
+        for record in rows:
+            row = dict(record)
+            tier = row["tracking_tier"]
+            if row["pinned"]:
+                queues["pinned"].append(row)
+                continue
+            age = now - (row["published"] or row["first_seen"])
+            recent = bucket_deltas(history.get(row["work_id"], []), HOUR, lower)
+            fast = sum(point.get("engagement", 0) for ts, point in recent.items()
+                       if ts >= bucket_at(now-6*HOUR, HOUR))
+            residual = sum(point.get("engagement", 0) for point in recent.values())
+            if age <= 3*DAY or fast >= 10:
+                current = "hot"
+            elif age <= 14*DAY or residual > 0:
+                current = "warm"
+            elif age <= 30*DAY or now-row["added_at"] <= 30*DAY:
+                current = "cold"
+            else:
+                current = "stopped"
+            if current != tier:
+                changed.append((current, topic_id, platform, row["work_id"], tier))
+            row["tracking_tier"] = current
+            if current in population:
+                population[current] += 1
+            if current in queues and (not row["last_attempt"] or
+                                     now-row["last_attempt"] >= TIER_INTERVALS.get(current, 0)):
+                queues[current].append(row)
+        for tier, base in TIER_BUDGETS.items():
+            windows = max(1, TIER_INTERVALS[tier] // (topic["interval_minutes"]*60))
+            budget = max(base, math.ceil(population[tier] / windows))
+            queues[tier] = queues[tier][:budget]
+        if changed:
+            with self.connect(write=True, timeout=TOPIC_SAVE_TIMEOUT) as conn:
+                conn.executemany("""UPDATE topic_works SET tracking_tier=?
+                    WHERE topic_id=? AND platform=? AND work_id=? AND tracking_tier=? AND pinned=0""", changed)
+        return queues
 
     def record_attempt(self, conn, topic_id, platform, work_id, ts, sampled):
         conn.execute("""INSERT INTO tracker_attempts VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET ts=excluded.ts""",
@@ -591,7 +632,7 @@ class Database:
     def save_boards(self, entries):
         from .sections import cache_boards
 
-        with self.connect(write=True) as conn:
+        with self.connect(write=True, timeout=TOPIC_SAVE_TIMEOUT) as conn:
             self._store_boards(conn, entries)
             cache_boards(conn, entries)
 
@@ -602,7 +643,7 @@ class Database:
             [(r.platform, r.board, r.ts, r.title, r.rank, r.heat, safe_url(r.url)) for r in entries])
 
     def log_run(self, topic_id, platform, stage, adapter, started_at, ok, found, sampled, auth_status, message):
-        with self.connect(write=True) as conn:
+        with self.connect(write=True, timeout=TOPIC_SAVE_TIMEOUT) as conn:
             self._insert_run(conn, topic_id, platform, stage, adapter, started_at, ok, found,
                              sampled, auth_status, message)
 
@@ -769,7 +810,14 @@ def migrate_legacy_data(db, now=None):
                             (m.platform,m.work_id)=(w.platform,w.work_id)),0)
                     FROM tracked_works w JOIN works l ON (l.platform,l.id)=(w.platform,w.work_id)
                     WHERE w.platform='B站' AND l.last>=?""", (topic["id"], now-7*DAY))
+        reindex = conn.execute("INSERT OR IGNORE INTO tracker_migrations VALUES ('board-sources-v3')").rowcount
         if upgrade or bootstrap or imported["samples"] or imported["board_items"]:
             for row in conn.execute("SELECT * FROM topics").fetchall():
                 aggregate_topic(conn, topic_row(row))
+        elif reindex:
+            from .analytics import remove_legacy_positions
+            for row in conn.execute("SELECT * FROM topics").fetchall():
+                topic = topic_row(row)
+                if "B站" in topic["platforms"]:
+                    remove_legacy_positions(conn, topic)
         return {**imported, "bootstrapped": bootstrap}

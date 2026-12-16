@@ -21,6 +21,7 @@ SITES = {
     "抖音": ("douyin.com", "https://www.douyin.com/"),
     "小红书": ("xiaohongshu.com", "https://www.xiaohongshu.com/explore"),
 }
+WEIBO_HOSTS = ("m.weibo.cn", "weibo.com")
 FIELDS = {"B站": ("cookie",), "微博": ("cookie", "app_id", "app_secret"),
           "抖音": ("cookie", "app_id", "app_secret"), "小红书": ("cookie",), "tikhub": ("token",)}
 ENV = {
@@ -76,7 +77,7 @@ def redact_agent_fields(value, redact, field=None):
         return [redact_agent_fields(item, redact, field) for item in value]
     if isinstance(value, str) and field in {
             "name", "title", "titles", "board", "category", "section", "display_title", "macro_label", "author", "notes",
-            "keywords", "exclude", "url", "work_id", "focus", "auth_status"}:
+            "keywords", "exclude", "url", "work_id", "focus", "auth_status", "description", "tags", "tag", "keyword", "term", "facet", "benefit", "summary"}:
         result = redact(value)
         return "" if field == "url" and result != value else result
     return value
@@ -139,19 +140,29 @@ class Vault:
                 source = "environment"
             if value and credential_text(value):
                 values[field], sources[field] = value, source
+        if platform == "微博" and "cookie" in values and "cookie_by_host" in saved:
+            scoped = saved["cookie_by_host"]
+            if not isinstance(scoped, dict) or any(host not in WEIBO_HOSTS or not credential_text(value)
+                                                    for host, value in scoped.items()):
+                raise VaultError("微博分站登录格式无效，请重新同步")
+            values["cookie_by_host"] = scoped
         return values, sources
 
     def credentials(self, platform):
         with _file_lock:
             return self._effective(self._read(), platform)[0]
 
-    def save(self, platform, values, source="manual"):
+    def save(self, platform, values, source="manual", *, cookie_by_host=None):
         if not values or any(field not in FIELDS[platform] or not credential_text(value)
                              for field, value in values.items()):
             raise VaultError("凭证格式无效，请输入单行 Cookie 或密钥")
         with _file_lock:
             doc = self._read()
             saved = self._section(doc, platform)
+            if "cookie" in values:
+                saved.pop("cookie_by_host", None)
+                if cookie_by_host and platform == "微博":
+                    saved["cookie_by_host"] = cookie_by_host
             saved.update({key: value.strip() for key, value in values.items()})
             saved.setdefault("field_sources", {}).update(dict.fromkeys(values, source))
             saved.update(source=source, updated_at=int(time.time()))
@@ -200,9 +211,10 @@ class Vault:
             secrets = set()
             for name in FIELDS:
                 for key, raw in self._effective(doc, name)[0].items():
-                    secrets.add(raw)
-                    if key == "cookie":
-                        secrets.update(part.partition("=")[2].strip() for part in raw.split(";"))
+                    for value in (raw.values() if key == "cookie_by_host" else [raw]):
+                        secrets.add(value)
+                        if key in ("cookie", "cookie_by_host"):
+                            secrets.update(part.partition("=")[2].strip() for part in value.split(";"))
         terms = {encoded for secret in secrets if secret for encoded in {secret, quote(secret, safe=""), quote_plus(secret)}}
         # Common short cookie values such as 1 must not match inside unrelated titles or work IDs.
         alternatives = [re.escape(term) if len(term) >= 6 else rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])"
@@ -214,7 +226,7 @@ class Vault:
         if browser not in ("chrome", "edge") or platform not in SITES:
             raise VaultError("请选择该平台的 Chrome 或 Edge 登录记录")
         domain, _ = SITES[platform]
-        cookies = {}
+        cookies = []
         try:
             import browser_cookie3
 
@@ -223,7 +235,7 @@ class Vault:
                 jar = getattr(browser_cookie3, browser)(domain_name=host)
                 for cookie in jar:
                     if same_domain(cookie.domain, host) and not cookie.is_expired():
-                        cookies[cookie.name] = cookie.value
+                        cookies.append((cookie.domain, cookie.name, cookie.value))
         except Exception:
             if os.name == "nt":
                 raise VaultError("无法读取 Chrome／Edge 的 Cookie，可能受 Windows 浏览器加密保护。"
@@ -234,12 +246,27 @@ class Vault:
         return self._save_cookies(platform, cookies, browser)
 
     def _save_cookies(self, platform, cookies, source):
-        header = "; ".join(f"{name}={value}" for name, value in cookies.items()
-                           if re.fullmatch(r"[\w.\-]+", name, flags=re.ASCII)
-                           and isinstance(value, str) and value and ";" not in value and credential_text(value))
-        if not header:
-            raise VaultError("没有找到该平台的 Cookie，请登录后再同步或手动粘贴")
-        return self.save(platform, {"cookie": header}, source)
+        def header(rows):
+            return "; ".join(f"{name}={value}" for name, value in rows.items()
+                             if re.fullmatch(r"[\w.\-]+", name, flags=re.ASCII)
+                             and isinstance(value, str) and value and ";" not in value and credential_text(value))
+
+        if platform == "微博":
+            # Keep the two browser origins distinct even when cookie names collide.
+            scoped = {}
+            for host in WEIBO_HOSTS:
+                rows = {}
+                for domain, name, value in cookies:
+                    domain = domain.lower()
+                    if domain == host or (domain.startswith(".") and same_domain(host, domain[1:])):
+                        rows[name] = value
+                if token := header(rows):
+                    scoped[host] = token
+            if scoped:
+                return self.save(platform, {"cookie": next(iter(scoped.values()))}, source, cookie_by_host=scoped)
+        elif token := header({name: value for _, name, value in cookies}):
+            return self.save(platform, {"cookie": token}, source)
+        raise VaultError("没有找到该平台的 Cookie，请登录后再同步或手动粘贴")
 
 
 VERIFY_MESSAGES = {
@@ -556,9 +583,9 @@ class BrowserLogin:
                         session["sync"].clear()
                         try:
                             hosts = (domain, "weibo.cn") if platform == "微博" else (domain,)
-                            cookies = {row["name"]: row["value"] for row in browser.cookies()
+                            cookies = [(row["domain"], row["name"], row["value"]) for row in browser.cookies()
                                        if any(same_domain(row["domain"], host) for host in hosts)
-                                       and (row["expires"] == -1 or row["expires"] > time.time())}
+                                       and (row["expires"] == -1 or row["expires"] > time.time())]
                             self.vault._save_cookies(platform, cookies, "playwright")
                         except VaultError as exc:
                             self._state(session, "ready", str(exc))

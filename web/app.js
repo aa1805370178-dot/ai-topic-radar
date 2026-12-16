@@ -165,17 +165,7 @@ function siteBasis(source) {
 
 function siteCell(row, day) {
     const cell = el("div", null, "site-cell");
-    if (row.projection && row.rank != null) {
-        for (const [title, item] of [["参照降权", row], ["话题折算", row.projection]]) {
-            const line = el("div", null, "site-method");
-            line.append(el("b", title));
-            if (item.rank == null) line.append(el("span", siteReasons[item.reason] || "暂无估算"));
-            else line.append(el("strong", "第 " + fmt(item.rank) + " 名"), el("span", "/ " + fmt(item.candidate_count)));
-            cell.append(line);
-        }
-        if (row.rank_gap != null) cell.append(el("small", row.rank_gap
-            ? "两种估算相差 " + Math.abs(row.rank_gap) + " 名" : "两种估算同名次", "site-gap"));
-    } else if (row.rank != null) {
+    if (row.rank != null) {
         cell.append(el("strong", "第 " + fmt(row.rank) + " 名"),
             el("span", " / " + fmt(row.candidate_count) + " 个话题"));
     } else cell.append(el("span", siteReasons[row.reason] || "暂无估算"));
@@ -184,7 +174,13 @@ function siteCell(row, day) {
     const hint = combined ? row.coverage.map(c => c.platform).join("、")
         : day ? row.hours + "/24 小时" : date(source?.latest);
     if (source) cell.append(el("small", hint + " · 命中 " + fmt(row.matched_count) + "/" + fmt(row.sample_count) + " 条"));
+    if (!combined && source && source.platform !== "B站") cell.append(el("small", source.sources.join("、") + (source.source_kind === "mirror" && !source.sources[0]?.includes("镜像") ? " · 公开镜像" : "")));
     if (!combined && siteBasis(source)) cell.append(el("small", siteBasis(source)));
+    const coverage = row.chart_coverage;
+    if (coverage?.hours) cell.append(el("small", day ? "所有榜均有记录 " + coverage.complete_hours + "/" + coverage.hours + " 小时"
+        : (coverage.latest_national ? "综合榜" : "缺综合榜") + " · 分区 " + coverage.latest_partitions + "/" + coverage.expected));
+    if (!combined && source?.hit_groups && row.matched_count) cell.append(el("small", "仅标签命中 "
+        + source.hit_groups.tag_only.observations + (day ? " 个作品次" : " 条")));
     if (!combined && source?.platform === "B站" && row.sample_count && row.reference_id) {
         cell.append(el("small", "归组 " + fmt(100 * row.grouped_count / row.sample_count) + "% · 得分覆盖 "
             + fmt(row.grouped_score) + "%"));
@@ -192,14 +188,393 @@ function siteCell(row, day) {
     return cell;
 }
 
+const flowGroups = {title_only: "仅标题", both: "标题和标签", tag_only: "仅标签"};
+const signedGain = n => n == null ? "—" : (n > 0 ? "+" : "") + fmt(n);
+
+function showCoverage(body, flow, attempt) {
+    const c = flow.chart_coverage;
+    if (!c) return;
+    const details = el("details", null, "flow-coverage");
+    const note = (c.national ? "综合榜" : "综合榜缺采") + " · 分区 " + c.partitions + "/" + c.expected
+        + " · 满 100 条的榜 " + c.full + "/" + (c.expected + 1)
+        + (c.boards.length > 1 && !c.same_time ? " · 各榜时间不同" : "");
+    details.append(el("summary", note));
+    if (c.missing.length) details.append(el("p", "近 3 小时缺少 " + c.missing.map(b => b.replace("分区榜·", "")).join("、")));
+    if (attempt?.ts) {
+        const status = {partial:"部分成功", unavailable:"不可用", blocked:"请求受限", budget:"超时未采",
+            network:"网络异常", stale:"榜单过旧", skipped:"未请求", empty:"空榜", complete:"全部成功"};
+        details.append(el("p", "最近分区采集 " + date(attempt.ts) + " · " + (status[attempt.status] || attempt.status)));
+        const problems = Object.entries(attempt.boards || {}).filter(([, v]) => v.status !== "ok");
+        if (problems.length) details.append(el("p", problems.map(([k, v]) => k.replace("分区榜·", "")
+            + " " + (status[v.status] || v.status)).join("、")));
+    }
+    details.append(el("p", "同一视频优先计入综合榜。其余按分区榜顺序去重，缺少计数的时段不补零。"));
+    for (const b of c.boards) details.append(el("div", b.board + " · " + date(b.as_of) + " · 榜内 " + b.size
+        + " · 去重后 " + b.unique + " · 有标签 " + b.tagged + " · 有时速 " + b.measured + " · 可比 " + b.paired));
+    body.append(details);
+}
+
+const topicMetricNames = {view:"浏览", discuss:"讨论", dynamics:"动态", fav:"收藏", like:"点赞", share:"分享"};
+
+function renderTopicCache(parent, ref, data) {
+    const box = el("details", null, "platform-topic");
+    box.append(el("summary", "平台话题 · " + ref.name + (ref.id ? "　#" + ref.id : "")));
+    if (!data) {
+        box.append(el("small", "话题说明与计数尚未缓存。"));
+        parent.append(box);
+        return;
+    }
+    box.append(el("p", data.description || "话题页未提供说明"));
+    if (data.card?.name) {
+        const promo = el("p", "当前推广入口　");
+        promo.append(externalTitle({title:data.card.name, url:data.card.url}));
+        if (data.card.summary && !data.card.summary.includes("***")) promo.append(" · " + data.card.summary);
+        box.append(promo);
+    }
+    box.append(el("small", "话题页累计 · " + date(data.observed_at) + (data.stale ? " · 待更新" : "")
+        + " · 与单条视频播放分开统计"));
+    const metrics = el("div", null, "topic-counts");
+    for (const [key, label] of Object.entries(topicMetricNames)) {
+        const cell = el("div");
+        cell.append(el("small", label), el("b", fmt(data.metrics[key])));
+        if (data.delta?.[key] != null) cell.append(el("small", signedGain(data.delta[key])));
+        metrics.append(cell);
+    }
+    box.append(metrics);
+    if (data.previous_at) box.append(el("small", "增量对比 " + date(data.previous_at) + "，计数缺失或回退不计算。"));
+    if (data.history?.length > 1) {
+        const history = el("details");
+        history.append(el("summary", "最近 " + data.history.length + " 次观测"));
+        for (const h of data.history) history.append(el("small", date(h.ts) + "　"
+            + Object.entries(topicMetricNames).map(([k, label]) => label + " " + fmt(h[k])).join(" · ")));
+        box.append(history);
+    }
+    parent.append(box);
+}
+
+function renderTagTypes(parent, row, cache) {
+    if (row?.typed_at == null) {
+        parent.append(el("small", "类型待补 · " + (row?.tags?.join("、") || "暂无可用记录")));
+        return;
+    }
+    const via = row.tag_match_types?.map(t => t === "topic" ? "平台话题" : "普通标签").join("、");
+    parent.append(el("small", "普通标签　" + (row.ordinary_tags.map(t => t.name).join("、") || "未返回")),
+        el("small", "活动任务 ID　" + (row.mission_id ?? "未返回") + " · " + date(row.typed_at)
+            + (via ? " · 标签命中来自" + via : "")));
+    if (!row.platform_topics.length) parent.append(el("small", "平台话题　未返回"));
+    for (const ref of row.platform_topics) renderTopicCache(parent, ref, cache.find(t => t.id === ref.id));
+}
+
+async function lookupTopic(panel, keyword) {
+    const bv = keyword.startsWith("BV");
+    const params = bv ? {bv:keyword} : {platform_topic_id:keyword.slice(1)};
+    const result = await api("/api/agent/bili-topics?" + new URLSearchParams(params));
+    panel.replaceChildren(el("h4", "本地缓存 · " + keyword));
+    if (bv) renderTagTypes(panel, result.evidence, result.topics);
+    else if (result.topics.length) renderTopicCache(panel, result.topics[0], result.topics[0]);
+    else panel.append(el("p", "暂无这个平台话题的快照。"));
+    panel.querySelectorAll(".platform-topic").forEach(d => { d.open = true; });
+}
+
+function showEvidence(body, flow) {
+    const groups = flow.hit_groups;
+    if (!groups) return;
+    const grid = el("div", null, "flow-evidence");
+    for (const heading of ["命中依据", "条数", "可比", "时速增差"]) grid.append(el("small", heading));
+    for (const [key, label] of Object.entries({...flowGroups, total:"全部命中"})) {
+        const stats = key === "total" ? flow.matched : groups[key];
+        for (const v of [label, stats.count, stats.paired, signedGain(stats.rate_gain)]) grid.append(el(key === "total" ? "b" : "span", v));
+    }
+    body.append(grid);
+    const coverage = flow.evidence_coverage;
+    if (coverage) body.append(el("p", "类型已核 " + coverage.typed + "/" + flow.matched.count
+        + " · 有平台话题 " + coverage.with_topic + " 条 · 有活动任务 " + coverage.with_mission + " 条"));
+    const direct = flow.title_matches;
+    if (direct) body.append(el("p", "标题点名合计 " + direct.count + " 条 · 可比 " + direct.paired
+        + " 条 · 时速增差 " + signedGain(direct.rate_gain) + "（含双命中）"));
+    const described = Object.values(groups).reduce((n, g) => n + g.described, 0);
+    const mentioned = Object.values(groups).reduce((n, g) => n + g.description_hits, 0);
+    if (groups.title_only.untagged) body.append(el("p", "仅标题组有 " + groups.title_only.untagged + " 条暂无标签，补齐后分组可能变化。"));
+    body.append(el("p", "可读简介 " + described + " 条，其中 " + mentioned + " 条提到查询词。简介只供核对。"
+        + "增差单位为播放/小时，表示命中作品的变化，不能推断观看原因。", "section-note"));
+    if (flow.top_positive_share != null) {
+        body.append(el("p", "正增差 " + signedGain(flow.positive_gain)
+            + " · 负增差 " + signedGain(flow.negative_gain) + " · 最大单条占正增差 " + fmt(100 * flow.top_positive_share) + "%"));
+        const lead = flow.rising[0];
+        if (lead?.rate_gain > 0) {
+            const line = el("p", "贡献最大　");
+            line.append(externalTitle(lead), " " + signedGain(lead.rate_gain));
+            body.append(line);
+        }
+    }
+    if (flow.facets.length) body.append(el("p", "共现标签（可重叠）　" + flow.facets.map(f => f.tag + " " + f.count + " 条（标题点名 " + f.title_hits + "）").join("　")));
+    if (flow.matched.count > 0) body.append(el("h4", "命中明细 · 展示 " + flow.current.length + " / " + flow.matched.count));
+    for (const row of flow.current) {
+        const article = el("article", null, "flow-document");
+        const via = row.matched_by.length === 2 ? "both" : row.matched_by[0] + "_only";
+        article.append(externalTitle(row), el("p", flowGroups[via] + " · " + (row.category || "未知分区")
+            + " · " + row.board + " 第 " + row.rank + " 名 · 时速增差 " + signedGain(row.rate_gain)));
+        renderTagTypes(article, row, flow.topic_cache || []);
+        if (row.description) {
+            const d = el("details");
+            d.append(el("summary", (row.description_hit ? "简介提到查询词" : "简介未直接点名") + " · "
+                + (row.description_source === "tracking" ? "追踪库最近观测" : "公开详情采集") + " · " + date(row.description_observed_at)),
+                el("p", row.description));
+            article.append(d);
+        } else article.append(el("small", "尚无可用简介"));
+        body.append(article);
+    }
+}
+
+function showBiliCollection(body, policy, visit) {
+    const attempt = policy?.bili_attempt;
+    const error = attempt?.errors?.find(e => e.code === -352);
+    if (attempt?.status !== "blocked" && !attempt?.uploads_blocked) return;
+    const source = !error ? "B站部分请求" : error.path === "popular" ? "综合热门"
+        : error.path === "newlist" ? "新投稿" : error.rid === 0 ? "综合排行榜" : "分区榜";
+    const note = el("p", date(attempt.ts) + " · " + source + "受限" + (error ? "（-352）" : "")
+        + (policy.background_enabled ? " · 最早重试 " + date(attempt.ts + policy.partition_seconds) : " · 后台调度已暂停"));
+    if (error?.voucher_present === true) {
+        note.append(" · 收到验证凭据，能否人工验证以网站提示为准。");
+        const link = el("a", "查看 B站排行榜");
+        link.href = "https://www.bilibili.com/v/popular/rank/all/";
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        note.append(link);
+    } else if (error?.voucher_present === false) {
+        note.append(" · 本次未收到验证凭据");
+    }
+    body.append(note);
+    if (visit) body.append(el("p", "本话题最近一次成功回访 · " + date(visit.started_at) + " → "
+        + date(visit.finished_at) + " · 取得 " + fmt(visit.items_sampled) + " 条作品计数，回访不产生榜位。", "section-note"));
+}
+
+function renderFlow(topic, data) {
+    const flows = data.flow || [];
+    const root = $("#board-flow");
+    const prior = root.querySelector("select")?.value;
+    const priorScope = root.querySelector(".flow-scope")?.value;
+    const previous = root.querySelector(".flow-search input");
+    const draft = previous?.value || "";
+    const submitted = previous?.dataset.query;
+    const choose = el("select");
+    choose.setAttribute("aria-label", "查看平台热榜变化");
+    const scope = el("select", null, "flow-scope");
+    scope.setAttribute("aria-label", "热榜筛选范围");
+    scope.add(new Option("当前话题", "topic"));
+    scope.add(new Option("该平台全榜", "all"));
+    if (priorScope === "all") scope.value = "all";
+    const body = el("div");
+    root.replaceChildren(choose, scope, body);
+    for (const flow of flows) choose.add(new Option(flow.platform, flow.platform));
+    if (flows.some(f => f.platform === prior)) choose.value = prior;
+    let request = 0;
+    choose.onchange = scope.onchange = async () => {
+        const current = ++request;
+        const filtered = scope.value === "topic";
+        let flow = flows.find(f => f.platform === choose.value);
+        if (!flow) return;
+        if (!filtered) {
+            body.textContent = "读取全榜快照…";
+            try {
+                flow = await api("/api/agent/platform-trends?" + new URLSearchParams({platform:choose.value, hours:flow.hours}));
+            } catch (err) {
+                if (request === current) body.textContent = err.message;
+                return;
+            }
+            if (request !== current) return;
+        }
+        body.replaceChildren();
+        if (flow?.scope === "board_videos") {
+            showBiliCollection(body, data.refresh_policy, data.bili_resample);
+            showCoverage(body, flow, data.refresh_policy?.partition_attempt);
+            const form = el("form", null, "flow-search");
+            const input = el("input");
+            input.placeholder = "关键词、BV 或 #话题编号";
+            input.setAttribute("aria-label", "B站热榜关键词");
+            input.value = draft;
+            input.required = true;
+            input.maxLength = 100;
+            const submit = el("button", "查命中依据", "button subtle small");
+            const panel = el("div", null, "flow-query");
+            form.append(input, submit);
+            body.append(form, el("small", "独立查询 B站全榜快照，可查标题、完整标签、BV 或 #平台话题编号。"), panel);
+            form.onsubmit = async e => {
+                e.preventDefault();
+                const keyword = input.value.trim();
+                if (!keyword || submit.disabled) return;
+                input.dataset.query = keyword;
+                submit.disabled = true;
+                panel.textContent = "读取快照…";
+                try {
+                    if (/^(BV[a-zA-Z0-9]{10}|#[1-9][0-9]*)$/.test(keyword)) {
+                        await lookupTopic(panel, keyword);
+                        return;
+                    }
+                    const result = await api("/api/agent/platform-trends?" + new URLSearchParams({
+                        platform:"B站", keyword, hours:flow.hours, limit:10
+                    }));
+                    panel.replaceChildren(el("h4", "「" + keyword + "」 · " + date(result.as_of)
+                        + " · " + result.sample_count + " 条可见作品 · 有标签 " + result.tagged_count + " 条 · " + result.hours + " 小时对照"));
+                    if (result.hit_groups) showEvidence(panel, result);
+                    else panel.append(el("p", "当前服务未提供命中分组。"));
+                } catch (err) {
+                    panel.textContent = err.message || "读取失败";
+                } finally {
+                    submit.disabled = false;
+                }
+            };
+            if (submitted && submitted === draft.trim()) form.requestSubmit();
+        }
+        if (!flow?.sample_count) {
+            body.append(el("p", "近 3 小时暂无榜单快照。"));
+            return;
+        }
+        const sign = value => (value > 0 ? "+" : "") + fmt(value);
+        const video = flow.scope === "board_videos";
+        body.append(el("p", (filtered ? "「" + topic.name + "」命中 " + fmt(flow.matched.count) + " / " : "全榜 · ")
+            + fmt(flow.sample_count) + (video ? " 条视频" : " 条热词") + " · 最新快照 " + date(flow.as_of)
+            + (video ? " · 全榜有标签 " + flow.tagged_count + " 条 · 所选范围有时速 " + flow.matched.measured
+                + " 条，可比前后时速 " + flow.matched.paired + " 条" : ""), "section-note"));
+        if (!flow.matched.count) {
+            body.append(el("p", "当前快照没有命中本话题的" + (video ? "标题或完整标签。" : "热词。")));
+            return;
+        }
+        const sections = [[video ? "播放时速增加或榜位上升" : "榜位上升", flow.rising], ["对照时未上榜，本次在榜", flow.new_entries]];
+        if (!flow.rising.length && !flow.new_entries.length) sections.push(["当前榜单前列", flow.current]);
+        for (const [label, items] of sections) {
+            if (!items.length) continue;
+            body.append(el("h4", label));
+            for (const item of items) {
+                const line = el("div", null, "flow-item");
+                const info = el("div");
+                info.append(externalTitle(item));
+                if (item.matched_keywords) {
+                    const hits = item.matched_keywords;
+                    const evidence = [hits.title?.length && "标题命中「" + hits.title.join("、") + "」",
+                        hits.tag?.length && "标签命中「" + hits.tag.join("、") + "」"].filter(Boolean);
+                    if (evidence.length) info.append(el("small", evidence.join(" · ")));
+                }
+                info.append(el("small", item.board + " · 榜位 "
+                    + (item.previous_at ? date(item.previous_at) + " → " : "") + date(item.as_of)));
+                const delta = el("div");
+                delta.append(el("b", (item.prior_rank ? item.prior_rank + " → " : "") + "第 " + item.rank + " 名"));
+                if (item.views_per_hour != null) delta.append(el("small", fmt(item.views_per_hour) + " 播放/时"
+                    + (item.rate_gain == null ? "" : "（较前段 " + sign(item.rate_gain) + "）")),
+                    el("small", "播放 " + date(item.views_from) + " → " + date(item.views_at)));
+                line.append(info, delta);
+                body.append(line);
+            }
+        }
+        if (flow.subtopics.length) {
+            const details = el("details");
+            details.append(el("summary", "相关视频组 · " + flow.subtopics.length));
+            for (const group of flow.subtopics) details.append(el("p", group.name + " · " + group.count + " 条"
+                + (group.rate_gain == null ? "" : " · " + group.paired + " 条可比，时速变化 " + sign(group.rate_gain))));
+            body.append(details);
+        }
+    };
+    choose.onchange();
+}
+
+const termPageSize = 8;
+let termRequest = 0;
+let termOffset = 0;
+
+function termCard(row) {
+    const card = el("details", null, "term-card");
+    const header = el("summary");
+    const current = row.current;
+    header.append(el("b", row.keyword + " → " + row.term),
+        el("span", "同标题 " + current.support + "/" + current.focus + " 位作者"));
+    card.append(header);
+    card.append(el("p", "背景作者中有 " + current.outside + "/" + current.background
+        + " 位提到该词 · 首次入库 " + date(row.first_ts) + " · 最近新作 " + date(row.last_seen)));
+    if (row.qualified_at) {
+        const next = row.follow_up;
+        card.append(el("p", "初筛通过 " + date(row.qualified_at) + " · 后续新作者共现 "
+            + next.support + "/" + next.focus + " · 新作者背景 " + next.outside + "/" + next.background
+            + (row.verified_at ? " · 通过验证 " + date(row.verified_at) : " · 等待跨期验证")));
+    } else card.append(el("p", "已有多位作者提及，暂未通过统计初筛。"));
+    for (const example of row.examples || []) {
+        const link = el("a", example.title);
+        link.href = "https://www.bilibili.com/video/" + encodeURIComponent(example.work_id);
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        card.append(link);
+    }
+    return card;
+}
+
+async function loadTerms(offset = 0) {
+    const ticket = ++termRequest;
+    const box = $("#term-list");
+    const params = new URLSearchParams({keyword:$("#term-keyword").value, term:$("#term-text").value.trim(),
+        limit:termPageSize, offset});
+    try {
+        const result = await api("/api/agent/bili-terms?" + params);
+        if (ticket !== termRequest) return;
+        termOffset = offset;
+        const c = result.coverage;
+        const stamp = c ? "最近采集 " + date(result.as_of) + " · " + c.batches + " 批 · 近 "
+            + result.window_days + " 天已识别 " + fmt(c.authors) + " 位作者 · " + fmt(c.works) + " 条作品"
+            : "等待首次有效小时榜。只使用新版启用后采集的作品。";
+        box.replaceChildren(el("p", stamp, "section-note"),
+            el("p", "同一标题出现订阅词和关联词，按作者去重。通过初筛后，用后续新作者验证。统计关联不能证明观看原因。", "section-note"));
+        const columns = el("div", null, "term-columns");
+        for (const [key, label] of [["candidates", "候选词"], ["verified", "已验证关联词"]]) {
+            const group = el("div");
+            group.append(el("h4", label + " · " + result.counts[key]));
+            if (!result[key].length) group.append(el("p", result.counts[key] ? "本页无更多词条" : "暂无" + label, "section-note"));
+            for (const row of result[key]) group.append(termCard(row));
+            columns.append(group);
+        }
+        box.append(columns);
+        const max = Math.max(result.counts.candidates, result.counts.verified);
+        if (offset || max > termPageSize) {
+            const pager = el("div", null, "term-pager");
+            const back = button("上一页", () => loadTerms(offset-termPageSize), "button subtle small");
+            const next = button("下一页", () => loadTerms(offset+termPageSize), "button subtle small");
+            back.disabled = offset === 0;
+            next.disabled = offset + termPageSize >= max;
+            pager.append(back, el("span", "第 " + (1 + offset/termPageSize) + " 页"), next);
+            box.append(pager);
+        }
+    } catch (error) {
+        if (ticket === termRequest) box.textContent = "词库读取失败，请稍后重试。";
+    }
+}
+
+$("#term-filter").onsubmit = event => { event.preventDefault(); loadTerms(); };
+$("#term-keyword").onchange = () => loadTerms();
+$("#board-terms").ontoggle = event => { if (event.target.open) loadTerms(termOffset); };
+
+function termFilters(topic) {
+    const root = $("#board-terms");
+    root.hidden = !topic.platforms.includes("B站");
+    const filter = $("#term-keyword");
+    const old = filter.value;
+    filter.replaceChildren(new Option("全部订阅关键词", ""));
+    for (const word of topic.keywords) filter.add(new Option(word, word));
+    if (topic.keywords.includes(old)) filter.value = old;
+    if (filter.dataset.topic !== String(topic.id)) {
+        filter.dataset.topic = String(topic.id);
+        termOffset = 0;
+        $("#term-text").value = "";
+        filter.value = "";
+    }
+    if (root.open && !root.hidden) loadTerms(termOffset);
+}
+
 function renderSiteRanks(topic, data) {
+    termFilters(topic);
+    renderFlow(topic, data);
     const results = $("#site-results");
     const header = el("div", null, "site-row site-header");
     header.append(el("span", "比较范围"), el("span", "当前估算"), el("span", "近 24 小时估算"));
     results.replaceChildren(header);
     $("#site-note").textContent = "「" + topic.name + "」与同批样本中的话题比较。"
-        + (data.version ? "参照降权保留关键词总分，话题折算按最相似簇的匹配程度计分。"
-            + "B站新投稿单列，不参与综合。" : "B站使用跨分区视频和新投稿。")
+        + "B站按 BV 去重，综合热门列表不计分。标题或完整标签命中只计一次。"
         + (data.current[0].coverage.map(x => x.platform).join() !== data.day[0].coverage.map(x => x.platform).join()
             ? " 两列综合排名覆盖的平台不同。" : "");
     const proof = $("#site-proof");
@@ -213,20 +588,21 @@ function renderSiteRanks(topic, data) {
     const scopes = [];
     data.current.forEach((row, i) => {
         scopes.push({label: row.platform, current: row, day: data.day[i]});
+        if (row.national) scopes.push({label: "B站仅全站榜", current: row.national, day: data.day[i].national});
         if (row.uploads) scopes.push({label: "B站新投稿", current: row.uploads, day: data.day[i].uploads});
     });
     scopes.forEach(({label: name, current: row, day}, index) => {
         const line = el("div", null, "site-row");
         const label = el("b", name);
         if (index) label.prepend(swatch(row.platform));
-        const basis = !index ? "平台等权" : name === "B站新投稿" ? "独立对照" :
-            row.platform === "B站" ? (data.version ? "综合、热门及分区榜" : "视频互动与播放") : "公开热词";
+        const basis = !index ? "平台等权" : name === "B站新投稿" || name === "B站仅全站榜" ? "独立对照" :
+            row.platform === "B站" ? (data.version ? "全站榜 + 分区榜" : "视频互动与播放") : "公开热词";
         label.append(el("small", basis));
         line.append(label, siteCell(row, false), siteCell(day, true));
         results.append(line);
         picker.add(new Option(name, index));
     });
-    picker.value = String(Math.max(0, data.current.findIndex(row => row.platform === "B站")));
+    picker.value = String(Math.max(0, scopes.findIndex(row => row.label === "B站")));
     picker.onchange = () => {
         evidence.replaceChildren();
         for (const [period, caption] of [["current", "当前"], ["day", "近 24 小时"]]) {
@@ -246,7 +622,14 @@ function renderSiteRanks(topic, data) {
                     + " · " + source.hours + " 个有效小时" + extra));
                 if (source.states && source.platform === "B站") {
                     const s = source.states;
-                    card.append(el("p", "语义覆盖 " + source.semantic_count + "/" + source.sample_count
+                    if (source.hit_groups && row.matched_count) {
+                        card.append(el("p", "按每个有效小时分别归类，得分占该平台样本总分的比例。"));
+                        for (const [key, label] of Object.entries(flowGroups)) {
+                            const g = source.hit_groups[key];
+                            card.append(el("div", label + " · " + g.observations + " 个作品次 · " + fmt(g.score) + "%"));
+                        }
+                    }
+                    card.append(el("p", "带原生标签 " + source.tagged_count + " 条，标签补充命中 " + source.tag_only_count + " 条 · 语义覆盖 " + source.semantic_count + "/" + source.sample_count
                         + " 条 · 共 " + source.observations + " 次观察，增量 " + (s.delta || 0) + "，首次 " + (s.first || 0)
                         + "，间隔异常 " + (s.gap || 0) + "，回退 " + (s.rollback || 0) + "，字段变化 " + (s.fields_changed || 0)));
                 }
@@ -257,10 +640,6 @@ function renderSiteRanks(topic, data) {
                     + " · 实际覆盖 " + new Set(row.strata.map(s => s.age_start_hours)).size + "/4 个投稿年龄段，每段 6 小时。"
                     : "缺少随机抽页记录，旧样本来自固定页。"));
             }
-            const multi = row.multi_projection;
-            if (multi?.rank) card.append(el("h4", "多簇折算 · 第 " + multi.rank + " / " + multi.candidate_count + " 名"),
-                el("p", multi.supported + " 条命中关联 " + multi.cluster_count + " 个簇 · 系数 "
-                    + multi.coefficient.toFixed(3) + " · 折算得分 " + fmt(multi.score) + "%"));
             if (row.attachments?.length) {
                 card.append(el("h4", "最相似的参照簇 · 系数与降权前后得分"));
                 for (const a of row.attachments) card.append(el("div", a.name + " · " + a.coefficient.toFixed(3)
@@ -268,15 +647,11 @@ function renderSiteRanks(topic, data) {
                     + fmt(a.score) + "% → " + fmt(a.adjusted_score) + "%"
                     + (a.keywords?.length ? " · " + a.keywords.join("、") : "")));
             }
-            for (const [mode, estimate] of [["参照降权", row], ["话题折算", row.projection]]) {
-                if (!estimate) continue;
-                if (estimate.rank == null) {
-                    card.append(el("p", mode + " · " + siteReasons[estimate.reason]));
-                    continue;
-                }
-                card.append(el("h4", mode + " · 前五及相邻话题"));
+            if (row.rank == null) card.append(el("p", siteReasons[row.reason]));
+            else {
+                card.append(el("h4", "前五及相邻话题"));
                 const seen = new Set();
-                for (const peer of [...estimate.leaders, ...estimate.neighbors]) {
+                for (const peer of [...row.leaders, ...row.neighbors]) {
                     const id = JSON.stringify(peer);
                     if (seen.has(id)) continue;
                     seen.add(id);
@@ -302,6 +677,7 @@ async function loadSiteRanks(topic, force = false) {
     refresh.disabled = true;
     refresh.textContent = "检查中…";
     if (changed) {
+        $("#board-flow").replaceChildren();
         $("#site-results").textContent = "正在读取对照样本…";
         $("#site-note").textContent = "";
         $("#site-proof").replaceChildren();
@@ -329,7 +705,7 @@ async function loadSiteRanks(topic, force = false) {
     } finally {
         if (siteRequest === request) {
             refresh.disabled = false;
-            refresh.textContent = "更新估算";
+            refresh.textContent = "更新榜单";
         }
     }
 }
@@ -1121,6 +1497,13 @@ function authCard(platform, credential) {
         credential.updated_at ? "更新于 " + date(credential.updated_at) : null,
         credential.verified_at ? "验证于 " + date(credential.verified_at) : null, credential.verified_message]
         .filter(Boolean).join(" · ") || (platform === "tikhub" ? "按需启用 TikHub 备用采集渠道" : "使用公开渠道")));
+    const help = {
+        "微博": "登录验证和作品查询使用移动站。热搜直连使用网页版，返回 403 时会尝试镜像。浏览器同步会分站保存会话。",
+        "B站": "全站榜和分区榜使用公开请求。同步后，综合热门另列登录请求，便于与访客列表对照。",
+        "抖音": "实时热点榜可公开读取。作品搜索遇到验证挑战时会单独记录。",
+        "小红书": "登录验证用于作品搜索和回访。热点榜使用公开快照，过期后等待来源更新。"
+    }[platform];
+    if (help) card.append(el("p", help, "muted"));
     const actions = el("div", null, "auth-actions");
     const message = el("p");
     message.hidden = true;
@@ -1416,12 +1799,15 @@ function showHourlyReview(record) {
     panel.dataset.id = String(record.id);
     panel.hidden = false;
     const head = el("div", null, "hourly-head");
-    head.append(el("strong", "B站 · 小时研判"), el("small", "Codex · " + date(record.finished_at || record.created_at)));
+    const timestamp = record.finished_at || record.created_at;
+    const archived = (state.overview?.generated_at ?? Date.now()/1000) - timestamp > 3 * 3600;
+    head.append(el("strong", archived ? "B站 · 历史研判" : "B站 · 小时研判"), el("small", "Codex · " + date(timestamp)));
     const history = button("查看历史", () => {
         showAnalysis(record.id).catch(report);
         $("#analysis-panel").scrollIntoView({block: "start"});
     }, "button subtle small");
     head.append(history);
+    if (archived) return panel.replaceChildren(head);
     panel.replaceChildren(head, record.markdown ? renderReport(record.markdown)
         : el("p", record.error || "正在分析本轮样本…"));
 }
@@ -1767,17 +2153,17 @@ function observedGap(board) {
 }
 
 function isPopular(board) {
-    return board?.platform === "B站" && board.board === "热门榜";
+    return board?.platform === "B站" && (board.board === "热门榜" || board.board.startsWith("综合热门·"));
 }
 
 function boardName(board) {
-    if (isPopular(board)) return "B站 · 综合热门";
+    if (isPopular(board)) return "B站 · 综合热门 · " + (board.board === "热门榜" ? "历史未区分" : board.board.split("·")[1]);
     if (board.platform === "B站" && board.board === "综合排行榜") return "B站 · 全站排行榜";
     return board.platform + " · " + board.board;
 }
 
 function positionText(board, value) {
-    return "第 " + value + (isPopular(board) ? " 条" : " 名");
+    return "第 " + value + (isPopular(board) || board.position_kind === "list_position" ? " 条" : " 名");
 }
 
 let historyRequest = 0;
@@ -1788,7 +2174,8 @@ async function showBiliHistory() {
     try {
         const data = await api("/api/topics/" + state.id + "/curves?range=24h&granularity=raw&metric=board_rank&platforms=B站");
         if (request !== historyRequest) return;
-        const labels = ["综合排行榜", "热门榜"];
+        const labels = ["综合排行榜", "综合热门·登录请求", "综合热门·访客", "热门榜"]
+            .filter(label => data.board_series.some(b => b.board === label));
         const snapshots = new Map();
         for (const board of data.board_series) {
             if (!labels.includes(board.board)) continue;
@@ -1799,7 +2186,9 @@ async function showBiliHistory() {
         }
         const table = el("table");
         const header = table.createTHead().insertRow();
-        for (const name of ["采样时间", "全站排行榜 · 名次", "综合热门 · 列表位置"]) header.append(el("th", name));
+        header.append(el("th", "采样时间"));
+        for (const board of labels) header.append(el("th", boardName({platform:"B站", board}).slice(5)));
+        table.style.minWidth = (110 + 185 * labels.length) + "px";
         const body = table.createTBody();
         for (const [ts, pair] of [...snapshots].sort(([a],[b]) => b - a)) {
             const row = body.insertRow();
@@ -1824,21 +2213,26 @@ $("#bili-comparison").ontoggle = event => {
 };
 
 function boardOrder(a, b) {
-    return Number(b.platform === "B站" && b.board === "综合排行榜")
-        - Number(a.platform === "B站" && a.board === "综合排行榜");
+    const order = {综合排行榜: 0, "综合热门·登录请求": 1, "综合热门·访客": 2, 热门榜: 6};
+    const priority = b => b.platform === "B站" ? order[b.board] ?? 3 : b.source_kind === "mirror" ? 5 : 4;
+    return priority(a) - priority(b);
 }
 
 function workRank(board, current) {
     const leader = current ? board.current_leader : board.peak_leader;
     const cell = el("div", null, "work-rank");
     const dateTime = leader?.ts || (current ? board.latest_ts : null);
-    const label = isPopular(board) ? (current ? "当前列表位置" : "24 小时最靠前位置")
+    const label = board.position_kind === "list_position" ? (current ? (board.source_kind === "legacy" ? "历史末次位置" : "当前列表位置") : "24 小时最靠前位置")
         : (current ? "当前排名" : "24 小时最高排名");
     cell.append(el("small", label + (dateTime ? " · " + date(dateTime) : "")));
     if (leader) {
         const text = externalTitle(leader);
         text.title = leader.title;
         cell.append(el("strong", positionText(board, leader.rank)), text);
+        if (current && isPopular(board) && "national_position" in leader) {
+            cell.append(el("small", leader.national_position ? "同一视频 · 同轮全站榜第 " + leader.national_position + " 名"
+                : "同轮全站榜未见该视频", "same-video"));
+        }
     } else {
         cell.append(el("span", current && board.stale ? "快照已过期" : "未见相关内容", "muted"));
     }
@@ -1858,6 +2252,47 @@ $("#refresh-ranks").onclick = async () => {
     finally { node.disabled = false; node.textContent = "刷新榜单"; }
 };
 
+function renderSourceHealth(topic, data) {
+    const node = $("#source-health");
+    node.replaceChildren();
+    for (const platform of topic.platforms) {
+        const auth = state.overview.auth.platforms[platform] || {};
+        const jobs = data.collection?.[platform] || {};
+        const card = el("article");
+        const head = button(platform, () => openAuth(platform).catch(report), "check-platform");
+        const style = auth.verified_ok === true ? "good" : auth.verified_ok === false ? "bad" : "pending";
+        head.prepend(el("i", null, "dot " + style));
+        const status = platform === "微博" && auth.verified_message === "网页登录已确认" ? "移动站登录已确认"
+            : auth.verified_message || (auth.configured ? "待验证" : "公开渠道");
+        head.title = "打开认证设置";
+        const last = auth.verified_at ? " · " + date(auth.verified_at) : "";
+        card.append(head, el("small", status + last));
+        const latest = data.boards.filter(b => b.platform === platform && b.rank_eligible)
+            .sort((a,b) => b.latest_ts - a.latest_ts)[0];
+        card.append(el("span", latest ? latest.board + (latest.stale ? " · 已过期" : " · " + date(latest.latest_ts)) : "暂无榜单快照"));
+        for (const [key, name] of [["board", "榜单"], ["discover", "搜索"], ["resample", "回访"]]) {
+            const job = jobs[key];
+            if (!job) continue;
+            const info = job.notes.join("、") || (job.ok ? "" : "采集失败");
+            if (info) card.append(el("small", name + " · " + info + " · " + date(job.ts)));
+        }
+        node.append(card);
+    }
+    const pair = data.feed_comparison;
+    const box = $("#feed-comparison");
+    box.replaceChildren();
+    if (!pair) {
+        box.textContent = "等待同轮登录与访客快照。历史综合热门未区分请求身份。";
+        return;
+    }
+    box.append(el("b", "登录请求与访客 · " + date(pair.ts) + (pair.stale ? " · 已过期" : "")),
+        el("span", "前 " + pair.depth + " 条重合 " + pair.shared + " 条"));
+    if (pair.top10_overlap != null) box.append(el("span", "前 10 重合 " + fmt(100 * pair.top10_overlap) + "%"));
+    const rbo = el("span", "前排加权相似度 " + pair.rbo_ext.toFixed(3));
+    rbo.title = "RBO_EXT，p = 0.9。越接近 1，两份列表前排越相似。";
+    box.append(rbo, el("span", "近 24 小时对照 " + pair.pairs + " 轮"));
+}
+
 let lastBoardKey = "";
 function renderBoardReport(topic, report) {
     const {id, status, interval_minutes, last_sampled_at} = topic;
@@ -1868,7 +2303,7 @@ function renderBoardReport(topic, report) {
         !scheduler.running ? "面板调度暂停" : due > state.overview.generated_at ? "预计 " + date(due) : "等待调度";
     $("#topic-boards-heading").textContent = topic.name + " · 作品排名与热搜词";
     $("#bili-position-note").hidden = !topic.platforms.includes("B站");
-    const key = JSON.stringify([id, interval_minutes, plan, report?.boards, report?.unobserved_platforms]);
+    const key = JSON.stringify([id, interval_minutes, plan, state.overview.auth.platforms, report?.boards, report?.collection, report?.feed_comparison, report?.unobserved_platforms]);
     if (key === lastBoardKey) return;
     lastBoardKey = key;
     if ($("#bili-comparison").open && !$("#bili-position-note").hidden) showBiliHistory();
@@ -1878,12 +2313,15 @@ function renderBoardReport(topic, report) {
         $("#board-coverage").textContent = "请重启服务以读取榜单数据。";
         return;
     }
+    renderSourceHealth(topic, report);
     for (const board of [...report.boards].sort(boardOrder)) {
         const card = el("article", null, "board-card");
         const heading = el("h3", boardName(board));
         heading.prepend(swatch(board.platform));
         const cadence = el("div", null, "topic-cadence");
-        cadence.append(heading, el("small", "话题" + cycleText(interval_minutes * 60) + "采样 · " + plan));
+        const badge = board.source_kind === "legacy" ? "旧版记录 · 已停止采集" : isPopular(board) ? "推荐列表 · 仅作对照" : board.source_label || "平台榜单";
+        cadence.append(heading, el("small", badge));
+        if (isPopular(board)) card.classList.add("feed-card");
         card.append(cadence, workRank(board, true), workRank(board, false));
         const details = el("details");
         const list = el("div", null, "board-hits");
@@ -1894,6 +2332,7 @@ function renderBoardReport(topic, report) {
                 line.append(externalTitle(item),
                     el("p", (isPopular(board) ? "最靠前" : "最高") + positionText(board, item.best_rank)
                         + " · " + date(item.best_at) + " · " + latest
+                        + (item.median_position != null ? " · 出现 " + fmt(100 * item.appearance_ratio) + "% · 中位位置 " + item.median_position : "")
                         + (item.first_place_samples && !isPopular(board) ? " · " + item.first_place_samples + " 次采到第一名" : "")));
                 list.append(line);
             }
@@ -1925,7 +2364,7 @@ function renderBoardReport(topic, report) {
         container.append(card);
     }
     $("#board-coverage").textContent = (report.unobserved_platforms.length ? report.unobserved_platforms.join("、") + " 暂无快照。 " : "")
-        + "只展示匹配关键词的内容。当前取最近一次快照，超过 3 小时标为过期。近 24 小时最靠前的作品或热搜词可能与当前不同。";
+        + "话题" + cycleText(interval_minutes * 60) + "采样 · " + plan + "。只展示匹配关键词的内容。当前取最近一次快照，超过 3 小时标为过期。近 24 小时最靠前的作品或热搜词可能与当前不同。";
 }
 
 function renderBoardChart(data) {
@@ -1967,13 +2406,18 @@ let sampleMode = false, sampleRequest = 0;
 const sampleSelector = $("#sample-source");
 const moreSamples = $("#sample-more");
 
-function boardTiming(partition, policy, stamp) {
+function boardTiming(partition, policy, stamp, platform) {
     const step = policy?.foreground_seconds ?? 300;
-    const interval = partition ? policy?.partition_seconds ?? 3600 : step;
+    const bili = platform === "B站";
+    const interval = partition ? policy?.partition_seconds ?? 3600 : bili ? policy?.bili_seconds ?? step : step;
     const checked = policy?.checked_at;
     let next = checked ? checked + step : null;
-    if (partition && next && stamp && stamp + interval > next) {
-        next += Math.ceil((stamp + interval - next) / step) * step;
+    const attempt = policy?.bili_attempt;
+    const blocked = attempt?.status === "blocked" || attempt?.uploads_blocked;
+    const earliest = Math.max((stamp || 0) + interval, bili && attempt?.ts
+        ? attempt.ts + (blocked ? policy.partition_seconds : policy.bili_seconds) : 0);
+    if (bili && next && earliest > next) {
+        next += Math.ceil((earliest - next) / step) * step;
     }
     return {period: cycleText(interval), next: next ? hourFmt.format(next * 1000) : "待检查"};
 }
@@ -1981,8 +2425,8 @@ function boardTiming(partition, policy, stamp) {
 function showSampleTiming(selected, policy) {
     const partition = selected.board.startsWith("分区榜·");
     const source = boardData?.sources.find(s => s.platform === selected.platform);
-    const timing = boardTiming(partition, policy, source?.partition_ts || selected.latest_ts);
-    const current = partition ? selected.latest_ts === source?.partition_ts : source?.board_counts?.[selected.board];
+    const timing = boardTiming(partition, policy, partition ? source?.partition_ts : selected.latest_ts, selected.platform);
+    const current = isPopular(selected) ? selected.source_kind !== "legacy" : partition ? selected.latest_ts === source?.partition_ts : source?.board_counts?.[selected.board];
     const change = selected.last_position_change_at ? date(selected.last_position_change_at)
         : selected.snapshot_count < 2 ? "样本不足" : "未观察到变化";
     const facts = [
@@ -2250,7 +2694,7 @@ function showSection(section) {
 
 function sourceCard(source, policy, partition = false) {
     const stamp = partition ? source.partition_ts : source.ts;
-    const timing = boardTiming(partition, policy, stamp);
+    const timing = boardTiming(partition, policy, stamp, source.platform);
     const card = el("article", null, "source-card");
     const heading = el("h3", partition ? "B站分区榜" : source.platform);
     heading.prepend(swatch(source.platform));

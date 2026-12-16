@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -83,6 +84,21 @@ class TrackerDBTests(unittest.TestCase):
         with self.db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM topic_works").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM work_metrics").fetchone()[0], 1)
+
+    def test_queue_calculation_permits_other_platform_writes(self):
+        self.db.initialize()
+        topic = self.db.topics()[0]["id"]
+        with self.db.connect(write=True) as conn:
+            self.db.attach(conn, topic, NormalizedWork("B站", "test", "游戏", "", published=self.now), self.now)
+
+        def concurrent_writer(*args):
+            with self.db.connect(write=True, timeout=.1) as conn:
+                conn.execute("UPDATE topic_works SET pinned=1 WHERE work_id='test'")
+            return {}
+
+        with patch("tracker.analytics.bucket_deltas", side_effect=concurrent_writer) as calculate:
+            self.db.resampling_queue(topic, "B站", self.now)
+            calculate.assert_called_once()
 
     def test_independent_queue_budgets_rotate_failures_and_keep_hot_and_pinned(self):
         self.db.initialize()

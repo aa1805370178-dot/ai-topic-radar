@@ -90,7 +90,7 @@ class TrackerAPITests(unittest.TestCase):
 
     def test_ping_and_agent_summary_roll_up_window_and_mask_credentials(self):
         self.assertEqual(self.client.get("/ping").json(),
-                         {"ok": True, "service": "ai-topic-radar", "version": "2.0.0"})
+                         {"ok": True, "service": "ai-topic-radar", "version": "3.0.0"})
         topic = self.post_topic().json()
         secret = "fake-session-value"
         base = now_ts() // HOUR * HOUR - 8 * HOUR

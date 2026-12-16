@@ -13,7 +13,7 @@ from .event_history import identity_check
 from .trend_evidence import (board_gaps, comparable_rates, follow_up, follow_up_summary, round_windows,
                              slower_visits, summarize_cohort, summarize_slower, title_focus)
 from .sections import MAX_AGE
-from .site_ranks import counters, load_inputs, platform_sample, reference_groups
+from .board_flow import board_flow
 
 TrendSort = Literal["heat", "velocity", "acceleration", "breadth", "diffusion", "concentration",
                     "novelty", "persistence", "saturation", "accelerating_authors", "rate_gain", "revisit_rate"]
@@ -230,63 +230,11 @@ def tracked(conn, topic_id, platform, end, width, now, limit, sort_by):
     return result
 
 
-def public(conn, platform, end, width, now, limit, sort_by):
-    inputs = load_inputs(conn, [platform], now)
-    batches = sorted(inputs["batches"].get(platform, {}).values())
-    samples = [batch for batch in batches if now - batch[0] <= MAX_AGE]
-    mapping = inputs["semantic"]["mapping"]
-    names, weights, groups, coverage = platform_sample(platform, samples[-1:], mapping, False)
-    leaders = []
-    for name, keys in groups.items():
-        total = fsum(weights[k] for k in keys)
-        if not total:
-            continue
-        row = {"name": name[:80], "count": len(keys), "score": round(100 * total, 4)}
-        if platform == "B站":
-            top = max(weights[k] for k in keys)
-            row["top_video_share"] = round(top / total, 4)
-        if row["score"]:
-            leaders.append(row)
-    leaders.sort(key=lambda r: (-r["score"], r["name"]))
-    info = {"scope": "board_videos" if platform == "B站" else "hot_terms",
-            "as_of": coverage["latest"], "basis": coverage["basis"], "current": leaders[:limit]}
-    if platform != "B站":
-        # A list position is comparable only on the same chart, never across fallback providers.
-        moves = []
-        if samples:
-            latest, terms = samples[-1]
-            previous = [s for s in batches if abs(s[0] - (latest-width)) <= min(width / 2, HOUR)
-                        and s[1][0]["source"] == terms[0]["source"]]
-            if previous:
-                before, old = min(previous, key=lambda s: abs(s[0] - (latest-width)))
-                ranks = {r["id"]: r["rank"] for r in old if "rank" in r}
-                for row in terms:
-                    if row["id"] in ranks and ranks[row["id"]] > row["rank"]:
-                        moves.append({"title": row["title"][:80], "rank": row["rank"],
-                                      "up": ranks[row["id"]] - row["rank"]})
-                info.update(board=terms[0]["source"], previous_at=before)
-        info["climbing_terms"] = sorted(moves, key=lambda r: (-r["up"], r["rank"]))[:limit]
-        return info
-    titles, authors, history = {}, {}, defaultdict(list)
-    for stamp, items in batches:
-        if stamp < end - 2 * width - MAX_AGE:
-            continue
-        for row in items:
-            key = platform, row["id"]
-            if end - 2 * width <= stamp <= end:
-                titles[key] = row["title"]
-                authors[key] = row.get("creator")
-            history[key].append((stamp, counters(row), "board"))
-    measured = measure(titles, authors, {k: history[k] for k in titles}, platform, end, width)
-    clusters = {(None, label): keys for label, keys in reference_groups(titles, mapping).items()}
-    return info | summarize(titles, measured, clusters, limit, width, end, sort_by)
-
-
-def platform_trends(conn, platform, topic_id, now, hours=3, limit=5, sort_by="heat"):
+def platform_trends(conn, platform, topic_id, now, hours=3, limit=5, sort_by="heat", keyword="", facet=""):
     width = hours * HOUR
     end = now // HOUR * HOUR
     if topic_id is None:
-        result = public(conn, platform, end, width, now, limit, sort_by)
+        result = board_flow(conn, platform, now, hours, limit, keyword.strip(), facet.strip())
     else:
         result = tracked(conn, topic_id, platform, end, width, now, limit, sort_by) | {"scope": "tracked_works"}
     if topic_id is not None and result["events"]:
@@ -299,6 +247,9 @@ def platform_trends(conn, platform, topic_id, now, hours=3, limit=5, sort_by="he
         drill = {"tool": "radar_schedule_status", "args": {"limit_runs": 3}}
     else:
         drill = {"tool": "radar_chart_samples", "args": {"platform": platform, "limit": 5}}
+        if candidates := result["rising"] or result["current"]:
+            drill["args"]["board"] = candidates[0]["board"]
+        return result | {"topic_id": None, "generated_at": now, "next_call": drill}
     return {"platform": platform, "topic_id": topic_id, "generated_at": now, "hours": hours,
             "windows": {"prior_start": end - 2 * width, "current_start": end - width, "end": end},
             **result, "next_call": drill}
